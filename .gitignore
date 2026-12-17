@@ -1,0 +1,13 @@
+# Build outputs
+/build/
+/easyos.iso
+/iso_root/
+
+# Third-party Limine files (downloaded by the user, see third_party/README.md)
+/third_party/limine/
+
+# Editor/OS cruft
+*.swp
+*~
+Thumbs.db
+.DS_Store

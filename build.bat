@@ -5,8 +5,10 @@ cd /d "%~dp0"
 rem ============================================================================
 rem  EasyOs build script
 rem  Compiles the libraries and the example kernels with Clang/LLD for x86_64,
-rem  packs the libraries into build\libeasyos.a and creates easyos.iso with
-rem  Limine (BIOS + UEFI). Limine itself is not bundled: see third_party\README.md
+rem  packs the libraries into build\libeasyos.a and creates the bootable ISO
+rem  images easyos.iso, build\files.iso and build\shell.iso with Limine
+rem  (BIOS + UEFI). Also builds tools\mkdisk.exe and the demo disk image
+rem  build\disk.img. Limine itself is not bundled: see third_party\README.md
 rem  and the "Getting Limine" section of README.md.
 rem
 rem  Usage:  build.bat          build everything
@@ -67,55 +69,53 @@ if exist "build" goto :cannot_clean
 
 mkdir "build\lib" || goto :failed
 mkdir "build\minimal" || goto :failed
+mkdir "build\files" || goto :failed
 mkdir "build\shell" || goto :failed
-mkdir "build\iso\boot\limine" || goto :failed
-mkdir "build\iso\EFI\BOOT" || goto :failed
-mkdir "build\iso_shell\boot\limine" || goto :failed
-mkdir "build\iso_shell\EFI\BOOT" || goto :failed
 
 rem --- Compiler flags ---------------------------------------------------------
 set "CFLAGS=-target x86_64-unknown-none-elf -std=c11 -O2 -g -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-common -fno-asynchronous-unwind-tables -fno-unwind-tables -m64 -march=x86-64 -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone -mcmodel=kernel -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Iinclude -Ithird_party/limine -Iexamples/shell"
 set "ASFLAGS=-target x86_64-unknown-none-elf -g -Iinclude -Ithird_party/limine -Iexamples/shell"
 
 rem --- Libraries --------------------------------------------------------------
-echo [1/5] Compiling EasyOs libraries...
+echo [1/8] Compiling EasyOs libraries...
 call :compile_c "lib\string\string.c" "build\lib\string.obj" || goto :failed
 call :compile_c "lib\console\console.c" "build\lib\console.obj" || goto :failed
 call :compile_c "lib\input\input.c" "build\lib\input.obj" || goto :failed
 call :compile_c "lib\keyboard\ps2.c" "build\lib\keyboard.obj" || goto :failed
+call :compile_c "lib\block\block.c" "build\lib\block.obj" || goto :failed
+call :compile_c "lib\block\ata.c" "build\lib\ata.obj" || goto :failed
+call :compile_c "lib\fs\fat.c" "build\lib\fat.obj" || goto :failed
 call :compile_c "lib\easyos\easyos.c" "build\lib\easyos.obj" || goto :failed
 call :compile_c "lib\easyos\limine.c" "build\lib\limine.obj" || goto :failed
 
-echo [2/5] Archiving build\libeasyos.a...
-"%AR%" rcs "build\libeasyos.a" "build\lib\string.obj" "build\lib\console.obj" "build\lib\input.obj" "build\lib\keyboard.obj" "build\lib\easyos.obj" "build\lib\limine.obj"
+echo [2/8] Archiving build\libeasyos.a...
+"%AR%" rcs "build\libeasyos.a" "build\lib\string.obj" "build\lib\console.obj" "build\lib\input.obj" "build\lib\keyboard.obj" "build\lib\block.obj" "build\lib\ata.obj" "build\lib\fat.obj" "build\lib\easyos.obj" "build\lib\limine.obj"
 if errorlevel 1 goto :failed
 
-rem --- Minimal example kernel (examples\minimal\main.c) -------------------------
-echo [3/5] Compiling and linking the minimal kernel...
+rem --- Minimal example kernel (examples\minimal\main.c) -----------------------
+echo [3/8] Compiling and linking the minimal kernel...
 call :compile_c "examples\minimal\main.c" "build\minimal\main.obj" || goto :failed
 
 "%LLD%" -m elf_x86_64 -nostdlib -static -z max-page-size=0x1000 -z noexecstack --gc-sections -T "lib\easyos\linker.ld" -o "build\easyos.elf" "build\minimal\main.obj" "build\libeasyos.a"
 if errorlevel 1 goto :failed
 if not exist "build\easyos.elf" goto :failed
 
-rem --- ISO --------------------------------------------------------------------
-echo [4/5] Creating easyos.iso with Limine (BIOS + UEFI)...
-copy /Y "limine.conf" "build\iso\boot\limine\limine.conf" >nul || goto :failed
-copy /Y "third_party\limine\limine-bios.sys" "build\iso\boot\limine\limine-bios.sys" >nul || goto :failed
-copy /Y "third_party\limine\limine-bios-cd.bin" "build\iso\boot\limine\limine-bios-cd.bin" >nul || goto :failed
-copy /Y "third_party\limine\limine-uefi-cd.bin" "build\iso\boot\limine\limine-uefi-cd.bin" >nul || goto :failed
-copy /Y "third_party\limine\BOOTX64.EFI" "build\iso\EFI\BOOT\BOOTX64.EFI" >nul || goto :failed
-copy /Y "build\easyos.elf" "build\iso\boot\easyos.elf" >nul || goto :failed
+echo [4/8] Creating easyos.iso with Limine (BIOS + UEFI)...
+call :make_iso "build\easyos.elf" "easyos.iso" || goto :failed
 
-"%XORRISO%" -as mkisofs -R -r -J -b boot/limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus -apm-block-size 2048 --efi-boot boot/limine/limine-uefi-cd.bin -efi-boot-part --efi-boot-image --protective-msdos-label "build\iso" -o "easyos.iso"
+rem --- Filesystem example kernel (examples\files\main.c) ----------------------
+echo [5/8] Compiling and linking the filesystem example...
+call :compile_c "examples\files\main.c" "build\files\main.obj" || goto :failed
+
+"%LLD%" -m elf_x86_64 -nostdlib -static -z max-page-size=0x1000 -z noexecstack --gc-sections -T "lib\easyos\linker.ld" -o "build\files.elf" "build\files\main.obj" "build\libeasyos.a"
 if errorlevel 1 goto :failed
+if not exist "build\files.elf" goto :failed
 
-echo Installing the Limine BIOS boot code into the ISO...
-"third_party\limine\limine.exe" bios-install "easyos.iso"
-if errorlevel 1 goto :failed
+echo [6/8] Creating build\files.iso with Limine (BIOS + UEFI)...
+call :make_iso "build\files.elf" "build\files.iso" || goto :failed
 
-rem --- Optional shell example (examples\shell) ----------------------------------
-echo [5/5] Building the optional shell example ISO (build\shell.iso)...
+rem --- Optional shell example (examples\shell) --------------------------------
+echo [7/8] Building the optional shell example ISO (build\shell.iso)...
 call :compile_c "examples\shell\shell.c" "build\shell\shell.obj" || goto :failed
 call :compile_c "examples\shell\interrupts.c" "build\shell\interrupts.obj" || goto :failed
 call :compile_s "examples\shell\isr.S" "build\shell\isr.obj" || goto :failed
@@ -124,27 +124,28 @@ call :compile_s "examples\shell\isr.S" "build\shell\isr.obj" || goto :failed
 if errorlevel 1 goto :failed
 if not exist "build\shell.elf" goto :failed
 
-copy /Y "limine.conf" "build\iso_shell\boot\limine\limine.conf" >nul || goto :failed
-copy /Y "third_party\limine\limine-bios.sys" "build\iso_shell\boot\limine\limine-bios.sys" >nul || goto :failed
-copy /Y "third_party\limine\limine-bios-cd.bin" "build\iso_shell\boot\limine\limine-bios-cd.bin" >nul || goto :failed
-copy /Y "third_party\limine\limine-uefi-cd.bin" "build\iso_shell\boot\limine\limine-uefi-cd.bin" >nul || goto :failed
-copy /Y "third_party\limine\BOOTX64.EFI" "build\iso_shell\EFI\BOOT\BOOTX64.EFI" >nul || goto :failed
-copy /Y "build\shell.elf" "build\iso_shell\boot\easyos.elf" >nul || goto :failed
+call :make_iso "build\shell.elf" "build\shell.iso" || goto :failed
 
-"%XORRISO%" -as mkisofs -R -r -J -b boot/limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus -apm-block-size 2048 --efi-boot boot/limine/limine-uefi-cd.bin -efi-boot-part --efi-boot-image --protective-msdos-label "build\iso_shell" -o "build\shell.iso"
-if errorlevel 1 goto :failed
-"third_party\limine\limine.exe" bios-install "build\shell.iso"
+rem --- Demo disk image (tools\mkdisk.c runs on the host) ----------------------
+echo [8/8] Building tools\mkdisk.exe and the demo disk image build\disk.img...
+"%CLANG%" -O2 -Wall -Wextra -Werror -Iinclude "tools\mkdisk.c" -o "build\mkdisk.exe"
+if errorlevel 1 (
+    echo [ERROR] Host compilation of tools\mkdisk.c failed.
+    goto :failed
+)
+"build\mkdisk.exe" "build\disk.img"
 if errorlevel 1 goto :failed
 
 echo.
 echo ============================================================
 echo  [OK] Build finished successfully.
-for %%F in ("easyos.iso") do echo   ISO : %%~fF  [%%~zF bytes]
-for %%F in ("build\shell.iso") do echo   DEMO: %%~fF  [%%~zF bytes]
-for %%F in ("build\easyos.elf") do echo   ELF : %%~fF  [%%~zF bytes]
+for %%F in ("easyos.iso" "build\files.iso" "build\shell.iso" "build\disk.img") do echo   %%~nxF : %%~fF  [%%~zF bytes]
+for %%F in ("build\libeasyos.a" "build\easyos.elf" "build\files.elf" "build\shell.elf" "build\mkdisk.exe") do echo   %%~nxF : %%~fF  [%%~zF bytes]
 echo ============================================================
 echo  Minimal kernel:  run.bat
-echo  Shell example:   run.bat shell
+echo  Files example:   run.bat files
+echo  Shell demo:      run.bat shell
+echo  Shell + disk:    run.bat shell disk
 echo  Manual:          qemu-system-x86_64 -M pc -m 512M -cdrom easyos.iso -boot d -vga std
 echo.
 exit /b 0
@@ -166,6 +167,35 @@ if errorlevel 1 (
 )
 exit /b 0
 
+rem Build a hybrid BIOS + UEFI ISO: make_iso <kernel.elf> <output.iso>
+:make_iso
+set "ISO_ELF=%~1"
+set "ISO_OUT=%~2"
+set "ISO_STAGE=build\iso_%~n2"
+if exist "%ISO_STAGE%" rmdir /s /q "%ISO_STAGE%"
+mkdir "%ISO_STAGE%\boot\limine" >nul 2>nul
+if errorlevel 1 exit /b 1
+mkdir "%ISO_STAGE%\EFI\BOOT" >nul 2>nul
+if errorlevel 1 exit /b 1
+copy /Y "limine.conf" "%ISO_STAGE%\boot\limine\limine.conf" >nul
+if errorlevel 1 exit /b 1
+copy /Y "third_party\limine\limine-bios.sys" "%ISO_STAGE%\boot\limine\limine-bios.sys" >nul
+if errorlevel 1 exit /b 1
+copy /Y "third_party\limine\limine-bios-cd.bin" "%ISO_STAGE%\boot\limine\limine-bios-cd.bin" >nul
+if errorlevel 1 exit /b 1
+copy /Y "third_party\limine\limine-uefi-cd.bin" "%ISO_STAGE%\boot\limine\limine-uefi-cd.bin" >nul
+if errorlevel 1 exit /b 1
+copy /Y "third_party\limine\BOOTX64.EFI" "%ISO_STAGE%\EFI\BOOT\BOOTX64.EFI" >nul
+if errorlevel 1 exit /b 1
+copy /Y "%ISO_ELF%" "%ISO_STAGE%\boot\easyos.elf" >nul
+if errorlevel 1 exit /b 1
+"%XORRISO%" -as mkisofs -R -r -J -b boot/limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus -apm-block-size 2048 --efi-boot boot/limine/limine-uefi-cd.bin -efi-boot-part --efi-boot-image --protective-msdos-label "%ISO_STAGE%" -o "%ISO_OUT%"
+if errorlevel 1 exit /b 1
+echo Installing the Limine BIOS boot code into %ISO_OUT%...
+"third_party\limine\limine.exe" bios-install "%ISO_OUT%"
+if errorlevel 1 exit /b 1
+exit /b 0
+
 rem --- Clean -------------------------------------------------------------------
 :clean
 if exist "build" rmdir /s /q "build"
@@ -176,7 +206,8 @@ exit /b 0
 
 :usage
 echo Usage: build.bat [clean]
-echo   (no arguments)  compile libraries + examples, create easyos.iso and build\shell.iso
+echo   (no arguments)  compile libraries + examples, create easyos.iso, build\files.iso,
+echo                   build\shell.iso, build\disk.img and build\libeasyos.a
 echo   clean           remove build outputs and easyos.iso
 exit /b 0
 

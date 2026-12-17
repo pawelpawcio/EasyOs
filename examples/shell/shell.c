@@ -34,6 +34,7 @@ static volatile struct limine_bootloader_info_request bootloader_info_request = 
 static const struct limine_framebuffer *g_framebuffer;
 static const char *g_bootloader_name = "Limine";
 static const char *g_bootloader_version = "unknown";
+static bool g_fs_ready;
 
 static char ascii_lower(char character) {
     if (character >= 'A' && character <= 'Z') {
@@ -79,6 +80,9 @@ static void print_help(void) {
     console_write_line("  keys            keyboard driver counters (IRQs, scancodes, queues)");
     console_write_line("  events          drain and print raw key events (arrows, F-keys, ...)");
     console_write_line("  colors          print the console colour palette");
+    console_write_line("  disk            ATA disks and mounted FAT filesystem information");
+    console_write_line("  ls [path]       list a FAT directory (default: root)");
+    console_write_line("  cat <file>      print a file from the FAT disk");
     console_write_line("  tasks           show ideas for what to implement next");
     console_write_line("  halt            stop the CPU (close the emulator window to exit)");
     console_putc('\n');
@@ -105,6 +109,16 @@ static void print_info(void) {
     console_printf("  IRQ1 count   : %llu\n", (unsigned long long)keyboard_irq_count());
     console_printf("  scancodes    : %llu\n", (unsigned long long)keyboard_scancode_count());
     console_printf("  queued input : %zu raw events, %zu chars\n", input_pending_events(), input_pending_chars());
+
+    if (g_fs_ready) {
+        struct block_device *disk = fs_device();
+        console_printf("Filesystem : %s on %s, %llu KiB total, %llu KiB free\n",
+                       fs_type(), disk != NULL ? disk->name : "?",
+                       (unsigned long long)(fs_total_bytes() / 1024u),
+                       (unsigned long long)(fs_free_bytes() / 1024u));
+    } else {
+        console_write_line("Filesystem : not mounted (attach a disk with run.bat shell disk)");
+    }
 }
 
 static void print_keys(void) {
@@ -162,6 +176,99 @@ static void print_colors(void) {
     console_putc('\n');
 }
 
+static void print_disk(void) {
+    int disks = ata_disk_count();
+    console_printf("ATA disks (primary IDE bus): %d\n", disks);
+    for (int i = 0; i < disks; i++) {
+        struct block_device *device = ata_disk(i);
+        if (device == NULL) {
+            continue;
+        }
+        const char *model = ata_model(i);
+        console_printf("  %s: %s%s%llu KiB (%llu sectors of 512 bytes), read-only\n",
+                       device->name,
+                       model[0] != '\0' ? model : "unknown model",
+                       model[0] != '\0' ? ", " : "",
+                       (unsigned long long)(block_size_bytes(device) / 1024u),
+                       (unsigned long long)device->sector_count);
+    }
+
+    if (fs_is_mounted()) {
+        struct block_device *device = fs_device();
+        console_printf("Mounted: %s on %s\n", fs_type(),
+                       device != NULL ? device->name : "?");
+        console_printf("  total : %llu KiB\n",
+                       (unsigned long long)(fs_total_bytes() / 1024u));
+        console_printf("  free  : %llu KiB\n",
+                       (unsigned long long)(fs_free_bytes() / 1024u));
+        console_write_line("The FAT driver is read-only and uses 8.3 short names.");
+    } else {
+        console_write_line("No FAT filesystem mounted.");
+        console_write_line("Attach a disk image with: run.bat shell disk");
+    }
+}
+
+static void print_ls(const char *path) {
+    if (!g_fs_ready) {
+        console_write_line("No filesystem mounted. Attach a disk with: run.bat shell disk");
+        return;
+    }
+    if (path == NULL || *path == '\0') {
+        path = "/";
+    }
+
+    struct fs_entry entries[24];
+    int total = fs_list(path, entries, 24);
+    if (total < 0) {
+        console_printf("Not a directory or not found: '%s'\n", path);
+        return;
+    }
+
+    console_printf("Directory %s (%d entr%s)\n", path, total,
+                   total == 1 ? "y" : "ies");
+    int shown = total < 24 ? total : 24;
+    for (int i = 0; i < shown; i++) {
+        if (entries[i].is_dir) {
+            console_printf("  %-12s <DIR>\n", entries[i].name);
+        } else {
+            console_printf("  %-12s %8u bytes\n",
+                           entries[i].name, (unsigned)entries[i].size);
+        }
+    }
+    if (total > shown) {
+        console_printf("  ... and %d more\n", total - shown);
+    }
+}
+
+static void print_cat(const char *path) {
+    if (!g_fs_ready) {
+        console_write_line("No filesystem mounted. Attach a disk with: run.bat shell disk");
+        return;
+    }
+    if (path == NULL || *path == '\0') {
+        console_write_line("Usage: cat <file>");
+        return;
+    }
+
+    static char buffer[4096];
+    size_t size = 0;
+    if (!fs_read_file(path, buffer, sizeof(buffer) - 1, &size)) {
+        if (size > sizeof(buffer) - 1) {
+            console_printf("%s is too large (%zu bytes, limit %zu)\n",
+                           path, size, sizeof(buffer) - 1);
+        } else {
+            console_printf("Cannot read '%s'.\n", path);
+        }
+        return;
+    }
+
+    buffer[size] = '\0';
+    console_write(buffer);
+    if (size == 0 || buffer[size - 1] != '\n') {
+        console_putc('\n');
+    }
+}
+
 static void print_tasks(void) {
     console_write_line("Suggested next steps:");
     console_write_line("  [ ] USB HID / xHCI keyboard driver");
@@ -193,6 +300,12 @@ static void execute_command(const char *line) {
         print_events();
     } else if (command_is(line, "colors") || command_is(line, "colours")) {
         print_colors();
+    } else if (command_is(line, "disk") || command_is(line, "disks") || command_is(line, "mount")) {
+        print_disk();
+    } else if (command_is(line, "ls") || command_is(line, "dir")) {
+        print_ls(command_argument(line));
+    } else if (command_is(line, "cat") || command_is(line, "type")) {
+        print_cat(command_argument(line));
     } else if (command_is(line, "tasks") || command_is(line, "todo")) {
         print_tasks();
     } else if (command_is(line, "halt")) {
@@ -227,6 +340,14 @@ static void print_banner(void) {
                    console_columns(), console_rows(),
                    console_cell_width(), console_cell_height());
     console_printf("  Keyboard   : PS/2 %s\n", keyboard_is_ready() ? "ready (IRQ1 + polling fallback, US layout)" : "NOT DETECTED");
+    if (g_fs_ready) {
+        struct block_device *disk = fs_device();
+        console_printf("  Filesystem : %s on %s (%llu KiB free, read-only)\n",
+                       fs_type(), disk != NULL ? disk->name : "?",
+                       (unsigned long long)(fs_free_bytes() / 1024u));
+    } else {
+        console_write_line("  Filesystem : not mounted (use 'run.bat shell disk' for a disk)");
+    }
     console_write_line("  Type 'help' to list commands.");
     console_putc('\n');
 }
@@ -281,6 +402,9 @@ void kmain(void) {
     /* Optional: IDT + 8259 PIC so the PS/2 keyboard also raises IRQ1. */
     interrupts_init();
     interrupts_enable();
+
+    /* Probe the ATA bus and mount the first FAT filesystem (if a disk exists). */
+    g_fs_ready = fs_init();
 
     shell_run(framebuffer, bootloader_info_request.response);
     halt_forever();

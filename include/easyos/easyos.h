@@ -5,8 +5,11 @@
 #include <stdbool.h>
 #include <limine.h>
 
+#include <easyos/ata.h>
+#include <easyos/block.h>
 #include <easyos/console.h>
 #include <easyos/cpu.h>
+#include <easyos/fs.h>
 #include <easyos/input.h>
 #include <easyos/keyboard.h>
 #include <easyos/string.h>

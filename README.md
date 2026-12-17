@@ -54,10 +54,15 @@ setup is needed for it to work.
   layer. The library also supplies the Limine framebuffer request, base
   revision tag and request markers, so your kernel needs no Limine
   boilerplate.
+- **FAT filesystem + ATA disk** - read-only FAT12/FAT16/FAT32 driver with
+  path lookup, directory listing and whole-file reads, plus a polling ATA PIO
+  block driver for the primary IDE bus. No heap: you pass the entry array and
+  the file buffer.
 - **No heap, no libc** - all buffers are static or supplied by Limine, and
   the library builds with `-nostdlib`.
-- **Example build scripts** - `build.bat` builds `libeasyos.a` and two
-  bootable hybrid BIOS + UEFI ISO images with Clang/LLD and `xorriso`.
+- **Example build scripts** - `build.bat` builds `libeasyos.a`, three
+  bootable hybrid BIOS + UEFI ISO images, a small host tool
+  (`tools/mkdisk.c`) and a FAT16 demo disk image with Clang/LLD and `xorriso`.
 
 ## Repository layout
 
@@ -68,6 +73,9 @@ setup is needed for it to work.
 │  ├─ console.h             Framebuffer console + high-level input helpers
 │  ├─ input.h               Input queues, events and line editor
 │  ├─ keyboard.h            PS/2 keyboard driver
+│  ├─ block.h               Generic block device interface
+│  ├─ ata.h                 ATA PIO driver (primary IDE bus, read-only)
+│  ├─ fs.h                  Read-only FAT filesystem API
 │  ├─ string.h              Freestanding string/memory routines
 │  └─ cpu.h                 Inline port I/O and interrupt helpers
 ├─ lib/
@@ -75,6 +83,9 @@ setup is needed for it to work.
 │  ├─ console/font8x8.h     8x8 bitmap font (public domain)
 │  ├─ input/input.c         Raw event queue, cooked char queue, line editor
 │  ├─ keyboard/ps2.c        i8042 / PS/2 keyboard driver
+│  ├─ block/block.c         Bounds-checked block_read / block_write helpers
+│  ├─ block/ata.c           ATA PIO disk driver (LBA28, polling)
+│  ├─ fs/fat.c              FAT12/FAT16/FAT32 read-only driver
 │  ├─ string/string.c       memset, memcpy, strlen, ...
 │  ├─ easyos/easyos.c       easyos_init()
 │  ├─ easyos/limine.c       Limine requests, markers and the C _start entry point
@@ -83,11 +94,15 @@ setup is needed for it to work.
 │  ├─ README.md             Notes about the examples
 │  ├─ minimal/
 │  │  └─ main.c             The entire minimal kernel (plain C only)
+│  ├─ files/
+│  │  └─ main.c             Filesystem example: lists and reads files from disk
 │  └─ shell/
 │     ├─ shell.c            Optional interactive shell demo
 │     ├─ interrupts.c       Example IDT, exceptions and 8259 PIC setup
 │     ├─ interrupts.h
 │     └─ isr.S              Interrupt stubs for the shell example
+├─ tools/
+│  └─ mkdisk.c              Host tool: creates FAT16 disk images (demo or folder)
 ├─ third_party/README.md    Where to download Limine (files are not committed)
 ├─ limine.conf              Limine configuration copied to the ISO
 ├─ build.bat                Build libraries, examples and ISO images
@@ -109,6 +124,9 @@ The build scripts are `.bat` files for Windows (`cmd.exe`), so no `make`,
 | `xorriso` | Creating ISO images | `PATH`, then `%LOCALAPPDATA%\Cosmos\Tools\xorriso\xorriso.exe`, then `%ProgramFiles%\xorriso\xorriso.exe` |
 | Limine binaries + `limine.h` | Bootloader and protocol header | `third_party\limine\` (downloaded separately, see below) |
 | QEMU (`qemu-system-x86_64`) | Optional, for `run.bat` | `PATH`, then `%ProgramFiles%\qemu\qemu-system-x86_64.exe` |
+
+`tools/mkdisk.c` is a host program compiled by the same Clang found above;
+no extra toolchain is needed for it.
 
 ## Getting Limine
 
@@ -175,14 +193,19 @@ build.bat
 The script performs a clean build:
 
 1. Compiles the libraries in `lib/` and archives them into
-   `build/libeasyos.a` (`string`, `console`, `input`, `keyboard`, `easyos`).
+   `build/libeasyos.a` (`string`, `console`, `input`, `keyboard`, `block`,
+   `ata`, `fat`, `easyos`, `limine`).
 2. Compiles `examples/minimal/main.c`, links `build/easyos.elf` with the
-   library's shared linker script `lib/easyos/linker.ld`.
-3. Copies the Limine files and `limine.conf` into a staging directory,
-   creates `easyos.iso` with `xorriso` and installs the BIOS boot code with
-   `limine.exe bios-install`.
+   library's shared linker script `lib/easyos/linker.ld`, creates
+   `easyos.iso` with `xorriso` (using the Limine files and `limine.conf`) and
+   installs the BIOS boot code with `limine.exe bios-install`.
+3. Compiles `examples/files/main.c` and builds `build/files.iso` the same
+   way.
 4. Compiles `examples/shell/` (the shell demo plus its example IDT/PIC code)
    and builds `build/shell.iso` the same way.
+5. Compiles `tools/mkdisk.c` with Clang in host mode into
+   `build/mkdisk.exe` and runs it to create the 16 MiB FAT16 demo disk
+   `build/disk.img`.
 
 Outputs:
 
@@ -191,8 +214,28 @@ Outputs:
 | `build/libeasyos.a` | EasyOs static library |
 | `build/easyos.elf` | Minimal example kernel (ELF64, VMA `0xffffffff80000000`) |
 | `easyos.iso` | Hybrid BIOS + UEFI ISO of the minimal example |
+| `build/files.elf` | Filesystem example kernel |
+| `build/files.iso` | Hybrid BIOS + UEFI ISO of the filesystem example |
 | `build/shell.elf` | Shell example kernel |
 | `build/shell.iso` | Hybrid BIOS + UEFI ISO of the shell example |
+| `build/mkdisk.exe` | Host tool that creates FAT16 disk images |
+| `build/disk.img` | 16 MiB FAT16 demo disk (`HELLO.TXT`, `README.TXT`, `DOCS/`, `EMPTY/`) |
+
+### Making your own disk image
+
+`build\mkdisk.exe` creates FAT16 images with either the built-in demo files
+or the contents of a folder:
+
+```
+build\mkdisk.exe build\disk.img                      :: built-in demo layout, 16 MiB
+build\mkdisk.exe build\disk.img C:\path\to\folder    :: pack a folder, 16 MiB
+build\mkdisk.exe my.img C:\path\to\folder 32         :: pack a folder, 32 MiB
+```
+
+The size is optional and must be 9..127 MiB. File names are converted to
+uppercase 8.3 short names (longer names are truncated and collisions get a
+`~1`, `~2`, ... suffix), subfolders become directories and hidden files are
+skipped. The result is a raw, unpartitioned FAT16 volume (no MBR or GPT).
 
 Other commands:
 
@@ -207,14 +250,34 @@ The included `run.bat` rebuilds everything and starts QEMU with a PS/2
 keyboard:
 
 ```
-run.bat             :: minimal example (easyos.iso)
-run.bat shell       :: shell example (build\shell.iso)
+run.bat             :: minimal example (easyos.iso), no disk
+run.bat files       :: filesystem example (build\files.iso) + build\disk.img
+run.bat shell       :: shell example (build\shell.iso), no disk
+run.bat shell disk  :: shell example + build\disk.img (ls, cat, disk work)
+run.bat disk        :: minimal example + build\disk.img
 ```
+
+`disk` attaches `build\disk.img` as a raw IDE disk on the primary master
+(`-drive file=build\disk.img,format=raw,if=ide,index=0,media=disk`).
 
 Manual BIOS boot:
 
 ```
 qemu-system-x86_64 -M pc -m 512M -cdrom easyos.iso -boot d -vga std
+```
+
+Manual BIOS boot of the filesystem example with the demo disk:
+
+```
+qemu-system-x86_64 -M pc -m 512M -cdrom build\files.iso -boot d -vga std ^
+  -drive file=build\disk.img,format=raw,if=ide,index=0,media=disk
+```
+
+Manual BIOS boot of the shell with your own disk image:
+
+```
+qemu-system-x86_64 -M pc -m 512M -cdrom build\shell.iso -boot d -vga std ^
+  -drive file=my.img,format=raw,if=ide,index=0,media=disk
 ```
 
 Manual UEFI boot with OVMF (the NVRAM file must be writable, so use a copy
@@ -295,23 +358,36 @@ Everything else needed to boot comes from the library: the linker script
 `build.bat` compiles `main.c`, links it with `libeasyos.a` and builds the
 ISO.
 
+### Filesystem example (`examples/files/`)
+
+`main.c` is another single-file kernel. It calls `easyos_init(fb)`, then
+`fs_init()`, lists `/` and `DOCS` with `fs_list()`, reads `HELLO.TXT` with
+`fs_read_file()` and prints it. It is built into `build/files.iso` and is
+meant to be started with the demo disk (`run.bat files`). Without a disk it
+prints a short message explaining how to attach one.
+
 ### Shell demo (`examples/shell/`)
 
 `shell.c` uses the same library and additionally links `interrupts.c`,
 `interrupts.h` and `isr.S`, which install an IDT with exception reporting,
 remap the legacy 8259 PIC to vectors `0x20..0x2F` and unmask IRQ1. This
 shows the hardware interrupt path working alongside the polling fallback.
-The shell demo is built into `build/shell.iso` (`run.bat shell`).
+The shell demo is built into `build/shell.iso` (`run.bat shell`). It also
+calls `fs_init()` at startup; when a disk is attached (`run.bat shell disk`)
+the `disk`, `ls` and `cat` commands operate on the FAT filesystem.
 
 | Command | Action |
 |---------|--------|
 | `help`, `?` | Show available commands |
 | `clear`, `cls` | Clear the framebuffer console |
 | `echo <text>` | Print `<text>` back |
-| `info`, `about` | Framebuffer, console, cursor and keyboard information |
+| `info`, `about` | Framebuffer, console, cursor, keyboard and filesystem information |
 | `keys`, `kbd`, `status` | Keyboard counters: IRQ1, scancodes, queued events/chars |
 | `events`, `event` | Drain and print raw key events (arrows, F1-F12, modifiers) |
 | `colors`, `colours` | Print the console colour palette |
+| `disk`, `disks`, `mount` | ATA disks and mounted FAT filesystem information |
+| `ls [path]`, `dir` | List a FAT directory (default: root) |
+| `cat <file>`, `type` | Print a file from the FAT disk |
 | `tasks`, `todo` | Print suggested next steps |
 | `halt` | Stop the CPU (`cli; hlt`; close the emulator window) |
 
@@ -514,9 +590,136 @@ Header-only inline helpers:
   then restore.
 - `irq_enable()`, `irq_disable()` - `sti` / `cli`.
 - `cpu_pause()`, `cpu_halt()` - `pause` / `hlt`.
-- `inb(port)`, `outb(port, value)` - port I/O.
+- `inb(port)`, `outb(port, value)` - 8-bit port I/O.
+- `inw(port)`, `outw(port, value)` - 16-bit port I/O (used by the ATA PIO
+  driver's data register).
 - `io_wait()` - short delay through port `0x80` for legacy devices such as
   the 8259 PIC.
+
+### Block devices (`block.h`)
+
+A small abstraction so filesystems do not talk to hardware directly:
+
+```c
+struct block_device {
+    const char *name;          // short name such as "ata0"
+    uint32_t sector_size;      // bytes per sector, 512 for ATA
+    uint64_t sector_count;     // total addressable sectors
+    block_read_fn read;
+    block_write_fn write;      // NULL for read-only devices
+    void *context;             // driver-private data
+};
+
+bool block_read(struct block_device *device, uint64_t lba, uint32_t count,
+                void *buffer);
+bool block_write(struct block_device *device, uint64_t lba, uint32_t count,
+                 const void *buffer);
+bool block_is_read_only(const struct block_device *device);
+uint64_t block_size_bytes(const struct block_device *device);
+```
+
+`block_read()` and `block_write()` check the LBA range and that the buffer is
+not `NULL` before calling the driver; `block_write()` returns `false` on
+read-only devices. Sectors are numbered from 0 and are `device->sector_size`
+bytes each.
+
+### ATA PIO driver (`ata.h`)
+
+A polling-only driver for the legacy primary IDE bus, enough to read a disk
+image attached with QEMU's `-drive if=ide` (or real hardware in legacy IDE
+mode):
+
+```c
+bool ata_init(void);                  // probe primary master + slave
+int ata_disk_count(void);             // 0, 1 or 2
+struct block_device *ata_disk(int index);
+const char *ata_model(int index);     // IDENTIFY model string, or ""
+```
+
+- Uses PIO LBA28 reads with 512-byte sectors and supports disks up to
+  128 GiB (`0x0FFFFFFF` sectors); larger disks are clamped.
+- Handles both master and slave on the primary bus, floating bus and ATAPI
+  devices (skipped), and polls the status register with timeouts; no IRQ14
+  setup is needed.
+- Every `ata_init()` call re-probes the bus; `ata_disk()` returns stable
+  `struct block_device` pointers (`"ata0"`, `"ata1"`).
+- Read-only: `write` is `NULL`, so `block_is_read_only()` is true. The
+  driver never issues a command that changes the disk.
+
+### Filesystem (`fs.h`)
+
+A read-only FAT12/FAT16/FAT32 driver that mounts one block device and uses a
+path-based API. No heap: directory entries and file contents are stored in
+caller-provided buffers, and the driver keeps only a few small static
+sectors/cache buffers (boot sector, FAT sector, directory sector).
+
+```c
+#define FS_MAX_NAME 64
+#define FS_MAX_PATH 256
+#define FS_ATTR_READ_ONLY 0x01u
+#define FS_ATTR_HIDDEN    0x02u
+#define FS_ATTR_SYSTEM    0x04u
+#define FS_ATTR_VOLUME_ID 0x08u
+#define FS_ATTR_DIRECTORY 0x10u
+#define FS_ATTR_ARCHIVE   0x20u
+
+struct fs_entry {
+    char name[FS_MAX_NAME];   // 8.3 name as stored, usually uppercase
+    uint32_t size;            // file size in bytes (0 for directories)
+    uint32_t first_cluster;   // first cluster of the file/directory
+    uint8_t attributes;       // FS_ATTR_* bits
+    bool is_dir;
+};
+
+bool fs_init(void);
+bool fs_mount(struct block_device *device);
+void fs_unmount(void);
+bool fs_is_mounted(void);
+struct block_device *fs_device(void);
+const char *fs_type(void);        // "FAT12", "FAT16", "FAT32" or "none"
+
+uint32_t fs_sector_size(void);
+uint64_t fs_total_bytes(void);
+uint64_t fs_free_bytes(void);
+bool fs_is_read_only(void);       // always true
+
+bool fs_stat(const char *path, struct fs_entry *entry);
+bool fs_exists(const char *path);
+int fs_list(const char *path, struct fs_entry *entries, int max_entries);
+bool fs_read_file(const char *path, void *buffer, size_t capacity,
+                  size_t *out_size);
+long long fs_file_size(const char *path);
+```
+
+- `fs_init()` probes the ATA disks (`ata_init()`), tries `fs_mount()` on each
+  one and keeps the first device that carries a valid FAT volume. It returns
+  `false` if there is no disk or no supported filesystem. `fs_mount()` can
+  also be used directly with any `struct block_device`.
+- Paths are relative to the volume root (`"/"` or `""` is the root), may use
+  `/` or `\` as separators, and are matched case-insensitively. Paths are
+  limited to `FS_MAX_PATH` bytes.
+- Only classic 8.3 short names are returned and matched. Long file name
+  (VFAT LFN) entries are skipped; on a disk with long names, use the
+  generated 8.3 alias (for example `LONGFI~1.TXT`). Volume labels, deleted
+  entries and the `.`/`..` entries are filtered out of `fs_list()`.
+- `fs_list(path, entries, max_entries)` writes up to `max_entries` entries
+  into `entries` and returns the total number of entries in the directory
+  (which may be larger than `max_entries`), or `-1` if the path is missing
+  or not a directory. Passing `max_entries = 0` counts entries only.
+- `fs_read_file()` reads the whole file. On success it sets `*out_size` to
+  the file size and returns `true`. If the file is larger than `capacity`,
+  it copies the first `capacity` bytes, sets `*out_size` to the full size
+  and returns `false`. `fs_file_size()` returns the size or `-1` for a
+  missing file or a directory.
+- `fs_free_bytes()` scans the FAT for unused cluster entries; it can take a
+  moment on large volumes, and returns 0 on error.
+- The volume must use 512-byte logical sectors (the ATA driver always does)
+  and a supported cluster size. The driver validates the BPB, requires the
+  data region to look like FAT12, FAT16 or FAT32, uses the first FAT copy and
+  never writes to the device. `fs_is_read_only()` is always `true`.
+- The FAT and directory readers cache one sector each, so sequential
+  directory scans and file reads are reasonably quick even though the ATA
+  driver is PIO-based.
 
 ## Using EasyOs in your own kernel
 
@@ -608,6 +811,18 @@ Header-only inline helpers:
   APIC/IOAPIC; no SMP support.
 - `halt` in the shell example stops the CPU but does not power off the
   machine (no ACPI poweroff); close the emulator window.
+- Filesystem support is read-only and limited to FAT12/FAT16/FAT32 with
+  8.3 short names: no long file names (LFN is skipped), no writes, no
+  create/delete, no VFAT/exFAT/NTFS/ext2, no partition tables (the FAT volume
+  must start at sector 0 of the disk), and no ISO 9660 reading from the boot
+  CD.
+- The ATA driver only handles the primary IDE bus in legacy PIO LBA28 mode
+  (two disks, 512-byte sectors, up to 128 GiB), with polling and no IRQ14.
+  AHCI/SATA, NVMe, USB storage, virtio-blk and ATAPI/optical drives are not
+  supported.
+- No heap: the FAT driver uses small static caches and a fixed stack buffer
+  for paths, and `fs_read_file()` reads into a caller buffer, so a file must
+  be read in one piece.
 
 Most of these are tracked in the [Roadmap / TODO](#roadmap--todo) section
 below, together with the larger features that could be added next.
@@ -625,7 +840,17 @@ Tested on QEMU 11.1.94 with BIOS and UEFI (OVMF) boot:
   unknown commands and scrolling past 50 lines,
 - minimal kernel (`easyos.iso`): line input and echo without IDT, PIC or
   interrupts (polling only),
-- shell example (`build/shell.iso`): same library plus IDT/PIC/IRQ1.
+- shell example (`build/shell.iso`): same library plus IDT/PIC/IRQ1,
+- filesystem example (`build/files.iso` + `build/disk.img`, BIOS): mounts
+  the FAT16 demo disk, lists `/` and `DOCS`, prints `HELLO.TXT`,
+- shell with disk (`build/shell.iso` + `build/disk.img`): `disk`, `ls`,
+  `ls DOCS`, `ls DOCS/SUB`, `cat HELLO.TXT`, `cat DOCS/INFO.TXT`,
+  `cat DOCS/SUB/DEEP.TXT`, missing paths and files, and the same commands
+  without a disk attached,
+- FAT16 image generated from a custom source folder (nested folders, empty
+  folder, spaces and long names converted to 8.3 with `~1` suffix),
+- hand-built FAT12 (1.44 MiB floppy layout) and FAT32 (40 MiB) images
+  attached as IDE disks: mounted, listed and read correctly.
 
 ## Roadmap / TODO
 
@@ -679,9 +904,22 @@ promised; contributions and pull requests are welcome. The list doubles as a
       free-list), stress tests, out-of-memory handling.
 - [ ] **Modules and command line**: Limine `module` and `cmdline` requests,
       loading modules (future drivers or an initramfs image).
-- [ ] **VFS and disks**: a small VFS (mount, open, read), a disk driver
-      (AHCI/NVMe/virtio-blk), a read-only filesystem (FAT32 or a custom one),
-      loading files from the ISO.
+- [ ] **VFS and more disks**: a small VFS layer on top of `block_device`
+      (open/read/seek, multiple mounts), AHCI/PCIe (SATA), NVMe and virtio-blk
+      drivers, reading the boot ISO (ISO 9660 / Limine modules), and MBR/GPT
+      partition parsing so a FAT volume on a partition can be mounted.
+- [ ] **Writable filesystem**: FAT write support (create, delete, write,
+      update FAT copies, directory allocation, LFN creation) and a small
+      journaling or copy-on-write filesystem of our own.
+- [ ] **Long file names and code pages**: parse VFAT LFN entries and expose
+      Unicode/UTF-8 names, handle OEM code pages (CP437/CP852) for 8.3
+      names, and show timestamps in `ls`.
+- [ ] **Streaming file API**: `fs_open` / `fs_read` / `fs_seek` / `fs_close`
+      so large files do not need a single buffer, plus `fs_walk()` to visit a
+      directory tree recursively.
+- [ ] **ATA improvements**: IRQ14-driven transfers, LBA48 for >128 GiB
+      disks, multi-sector PIO reads, IDENTIFY sector-size reporting, and
+      SMART/error recovery.
 - [ ] **ELF loader**: load user-mode programs, apply relocations, map
       segments, set up a user stack.
 

@@ -1,6 +1,6 @@
 # EasyOs examples
 
-Both examples link against the same `libeasyos.a` library and use the
+All examples link against the same `libeasyos.a` library and use the
 library's shared linker script (`lib/easyos/linker.ld`), Limine requests and
 C entry point (`_start` in `lib/easyos/limine.c`). The only file you write
 for a minimal kernel is `examples/minimal/main.c`.
@@ -8,7 +8,21 @@ for a minimal kernel is `examples/minimal/main.c`.
 | Folder | ISO | Description |
 |--------|-----|-------------|
 | `minimal/` | `easyos.iso` | A single C file: `easyos_init()`, `console_write_line()`, `console_read_line()`, `console_printf()`, plus a non-blocking input check. No IDT, PIC, IRQ setup or assembly file; the PS/2 keyboard is polled. |
-| `shell/` | `build/shell.iso` | Interactive demo built on the same library: `help`, `echo`, `info`, `keys`, `events`, `colors`, `clear`, `halt`. Adds its own IDT, 8259 PIC and IRQ1 handler to show hardware interrupts next to polling. |
+| `files/` | `build/files.iso` | Filesystem demo in a single C file: mounts the FAT disk, lists `/` and `DOCS`, and reads `HELLO.TXT`. Start with the demo disk (`run.bat files`). |
+| `shell/` | `build/shell.iso` | Interactive demo built on the same library: `help`, `echo`, `info`, `keys`, `events`, `colors`, `disk`, `ls`, `cat`, `clear`, `halt`. Adds its own IDT, 8259 PIC and IRQ1 handler to show hardware interrupts next to polling. |
+
+`build.bat` also builds `build/mkdisk.exe` (host tool from `tools/mkdisk.c`)
+and uses it to create the 16 MiB FAT16 demo image `build/disk.img` with
+`HELLO.TXT`, `README.TXT`, `DOCS/` (`INFO.TXT`, `LICENSE.TXT`,
+`SUB/DEEP.TXT`) and an empty `EMPTY/` folder. To pack your own folder:
+
+```
+build\mkdisk.exe build\disk.img C:\path\to\folder [size-mb]
+```
+
+Names are converted to uppercase 8.3 (longer names are truncated and get a
+`~1`, `~2`, ... suffix), hidden files are skipped, and `size-mb` is 9..127
+(default 16).
 
 ## minimal/
 
@@ -26,16 +40,42 @@ qemu-system-x86_64 -M pc -m 512M -cdrom easyos.iso -boot d -vga std
 
 or simply `run.bat`.
 
-## shell/
+## files/
 
-`shell.c` uses `console_read_line()` for input and adds raw key-event
-inspection. It links with `interrupts.c`, `isr.S` and `interrupts.h`, which
-install an IDT, remap the legacy 8259 PIC and unmask IRQ1.
+`main.c` is another single-file kernel. It calls `easyos_init(fb)` and then
+`fs_init()`, which probes the primary IDE bus and mounts the first FAT
+filesystem it finds. It prints the filesystem type, total size and free
+space, lists `/` and `DOCS` with `fs_list()`, and reads `HELLO.TXT` with
+`fs_read_file()`. Without a disk it prints a hint to use `run.bat files`.
+Only the library's FAT, block and ATA code is used; no extra assembly or
+interrupt setup is needed.
 
 Run it with:
 
 ```
-run.bat shell
+run.bat files
+```
+
+or manually:
+
+```
+qemu-system-x86_64 -M pc -m 512M -cdrom build\files.iso -boot d -vga std ^
+  -drive file=build\disk.img,format=raw,if=ide,index=0,media=disk
+```
+
+## shell/
+
+`shell.c` uses `console_read_line()` for input and adds raw key-event
+inspection. It links with `interrupts.c`, `isr.S` and `interrupts.h`, which
+install an IDT, remap the legacy 8259 PIC and unmask IRQ1. At startup it
+calls `fs_init()`; when a disk is attached the `disk`, `ls` and `cat`
+commands work on the mounted FAT filesystem.
+
+Run it with:
+
+```
+run.bat shell        :: no disk
+run.bat shell disk   :: with build\disk.img attached
 ```
 
 | Command | Action |
@@ -43,10 +83,13 @@ run.bat shell
 | `help`, `?` | list commands |
 | `clear`, `cls` | clear the console |
 | `echo <text>` | print text back |
-| `info`, `about` | framebuffer, console, cursor and keyboard information |
+| `info`, `about` | framebuffer, console, cursor, keyboard and filesystem information |
 | `keys`, `kbd`, `status` | IRQ1, scancode and input-queue counters |
 | `events`, `event` | drain and print raw key events (arrows, F1-F12, modifiers) |
 | `colors`, `colours` | print the console colour palette |
+| `disk`, `disks`, `mount` | ATA disks and mounted FAT filesystem information |
+| `ls [path]`, `dir` | list a FAT directory (default: root) |
+| `cat <file>`, `type` | print a file from the FAT disk (up to 4 KiB) |
 | `tasks`, `todo` | print suggested next steps |
 | `halt` | stop the CPU (`cli; hlt`) |
 

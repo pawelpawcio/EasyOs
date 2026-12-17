@@ -609,6 +609,9 @@ Header-only inline helpers:
 - `halt` in the shell example stops the CPU but does not power off the
   machine (no ACPI poweroff); close the emulator window.
 
+Most of these are tracked in the [Roadmap / TODO](#roadmap--todo) section
+below, together with the larger features that could be added next.
+
 ## Status and testing
 
 Tested on QEMU 11.1.94 with BIOS and UEFI (OVMF) boot:
@@ -623,6 +626,151 @@ Tested on QEMU 11.1.94 with BIOS and UEFI (OVMF) boot:
 - minimal kernel (`easyos.iso`): line input and echo without IDT, PIC or
   interrupts (polling only),
 - shell example (`build/shell.iso`): same library plus IDT/PIC/IRQ1.
+
+## Roadmap / TODO
+
+Ideas and planned work, roughly in order of usefulness. Nothing here is
+promised; contributions and pull requests are welcome. The list doubles as a
+"what could be added next" guide for anyone building on EasyOs.
+
+### Hardware and modern boot
+
+- [ ] **USB HID / xHCI keyboard** (and mouse): PCI enumeration (ECAM), xHCI
+      init, slot/transfer rings, HID report descriptor parsing, Usage ID →
+      `key_code_t` mapping, events injected through `input_push_event()`.
+      Goal: a USB keyboard works on `-M q35` without PS/2 emulation.
+- [ ] **Limine base revision 6 + LAPIC/IOAPIC**: move from the 8259 PIC to the
+      IOAPIC (ACPI MADT parsing, redirection table), EOI through the LAPIC,
+      keep IRQ1 working for PS/2. Goal: `keys` still shows IRQ1 increasing on
+      base revision 6.
+- [ ] **ACPI poweroff / reset**: make `halt` actually power the machine off
+      (FADT + PM1a_CNT, or QEMU port `0x604`) and add a `reboot` command.
+- [ ] **PS/2 mouse driver (IRQ12)**: detection, data streaming, 3/4-byte
+      packets with scroll wheel, motion and button events.
+- [ ] **COM1 (16550 UART)**: serial debug output and input, `console_printf()`
+      over the serial port, useful with `-serial stdio`.
+- [ ] **Multiboot2 / other boot protocols** in addition to Limine, so the
+      library can be reused with GRUB.
+
+### Time and reliability
+
+- [ ] **PIT / HPET / LAPIC timer**: periodic tick, tick counter, `sleep_ms()`,
+      `time_ms()`, a blinking software cursor, `uptime` in `info`.
+- [ ] **Key repeat and full Num Lock**: timer-driven key repeat, Num Lock
+      tracking, correct numeric keypad in both states, Num/Scroll Lock in
+      events and optionally the keyboard LEDs (`0xED`).
+- [ ] **Complete exception handling**: IST for #DF, #NMI, #MC and #DB; full
+      general-purpose register dump; #PF reporting with CR2; recovering from
+      #BP into a debugger.
+- [ ] **Kernel memory protection**: NX/W^X for sections, CR0.WP, SMEP/SMAP
+      when available, a guard page below the kernel stack, and a real kernel
+      stack in `.bss` instead of the bootloader stack.
+- [ ] **Early boot error screen**: print a readable message (e.g. via VGA text
+      mode) when there is no framebuffer or the base revision is unsupported,
+      instead of silently halting.
+
+### Memory and system layer
+
+- [ ] **Limine memory map**: `memmap` request, usable-region detection, a
+      simple physical memory manager (bitmap or free-list of 4 KiB pages).
+- [ ] **Page tables and mapping**: own page tables, mapping the framebuffer
+      and MMIO, `mmap`/`munmap` in the kernel, NX for data.
+- [ ] **Kernel heap**: `kmalloc` / `kfree` / `krealloc` (slab or a simple
+      free-list), stress tests, out-of-memory handling.
+- [ ] **Modules and command line**: Limine `module` and `cmdline` requests,
+      loading modules (future drivers or an initramfs image).
+- [ ] **VFS and disks**: a small VFS (mount, open, read), a disk driver
+      (AHCI/NVMe/virtio-blk), a read-only filesystem (FAT32 or a custom one),
+      loading files from the ISO.
+- [ ] **ELF loader**: load user-mode programs, apply relocations, map
+      segments, set up a user stack.
+
+### Processes and user mode
+
+- [ ] **GDT/TSS and ring 3**: own GDT, TSS with RSP0/IST, switching to user
+      mode (`iretq`), system calls (`syscall` or `int 0x80`).
+- [ ] **Scheduler**: processes/threads, context switching, timer-driven
+      preemption, `sleep`, `yield`, `exit`, `wait`.
+- [ ] **Syscall API**: `read`, `write`, `open`, `close`, `exit`,
+      `fork`/`exec` (or a simpler `spawn`), `brk`/`mmap`.
+- [ ] **User programs**: a simple ring-3 shell, test programs (echo, help),
+      and a shared mini-libc.
+- [ ] **SMP**: start APs through the Limine `mp` request / LAPIC INIT-SIPI,
+      per-CPU structures, spinlocks, IOAPIC routing across CPUs.
+
+### Console, fonts and languages
+
+- [ ] **Polish keyboard layout**: software layout with dead keys and AltGr
+      for ą/ć/ę/ł/ń/ó/ś/ź/ż, US/PL switching (shortcut or a `layout pl`
+      command), full Shift/Caps Lock coverage.
+- [ ] **UTF-8 + CP852**: decode multi-byte sequences, map them to glyphs,
+      handle invalid sequences, and accept `const char *` in UTF-8.
+- [ ] **8x16 font with national characters**: add ą ć ę ł ń ó ś ź ż (and
+      capitals), optionally a proportional font or selectable size, plus a
+      glyph test screen.
+- [ ] **Other code pages**: CP437/CP852 compatibility mode, box-drawing and
+      pseudo-graphics characters.
+- [ ] **Configurable cursor**: blinking software cursor driven by a timer,
+      underline or block shape, hide/show through the API (already partly
+      there).
+
+### Line editor and shell
+
+- [ ] **Command history** (up/down arrows), in-place editing (left/right,
+      Home/End, Delete), inserting in the middle of a line.
+- [ ] **Readline-style shortcuts**: Ctrl+A/E/W/K/L/P/N, Ctrl+D, Alt+B/F,
+      driven by raw key events instead of characters.
+- [ ] **Wrapped-line editing**: Backspace on a wrapped line moves the cursor
+      back to the previous row (the buffer already works; only the cursor
+      does not).
+- [ ] **Scrollback**: an off-screen history buffer, PageUp/PageDown (or
+      Shift+PageUp) scrolling, and a way back to the live screen.
+- [ ] **ANSI/VT100**: CSI sequence parser (16/256/truecolor, cursor
+      positioning, clear screen/line, save/restore cursor), alternate screen
+      buffer.
+- [ ] **More shell commands**: `uptime`, `meminfo`, `layout`, `font`,
+      `hexdump`, `reboot`, `history`, `sleep`, `repeat`, Tab completion.
+- [ ] **Global shortcuts**: Ctrl+Alt+Del to reboot, Ctrl+L to clear, F1 for
+      help.
+
+### Tooling and quality
+
+- [ ] **Automated QEMU tests**: a Python script (HMP `sendkey` + `screendump`
+      or QMP) run after `build.bat`; BIOS and UEFI boot tests, commands,
+      keys, "no panic" checks, screen or memory-marker comparison.
+- [ ] **Host-side unit tests**: `lib/string`, `lib/console` (on a fake
+      framebuffer), the `printf` parser, the scancode decoder and the input
+      queues, compiled with a normal host `clang`.
+- [ ] **CI**: a workflow (Windows runner) with LLVM, xorriso and QEMU that
+      builds the ISO and runs a smoke test.
+- [ ] **Diagnostics**: panic exit code through QEMU `isa-debug-exit`, port
+      `0xE9` / debugcon markers, boot logs.
+- [ ] **Console performance**: faster `fill_rect` (whole rows instead of a
+      per-pixel loop), double buffering, selective redraw, scroll-time
+      measurements.
+- [ ] **More framebuffer formats**: 8 bpp/palette or other models Limine may
+      return, screens larger than `CONSOLE_MAX_*`, and dynamic cell-buffer
+      allocation once a heap exists.
+- [ ] **API documentation**: Doxygen-style comments, more examples in
+      `examples/`, a changelog and versioning.
+- [ ] **Repository hygiene**: a `format`/`lint` script (clang-format,
+      clang-tidy) and a release process.
+
+### Smaller fixes
+
+- [ ] Right Alt does not act as AltGr yet (it is only `INPUT_MOD_ALT`).
+- [ ] The numeric keypad ignores Num Lock (always digits in the
+      non-extended path).
+- [ ] `console_putc()` ignores control bytes other than `\n \r \t \b \f`
+      (for example `\a`, `\v`); no bell.
+- [ ] `keyboard_poll()` reads at most 64 bytes per call; process the
+      controller in a loop for very fast typing.
+- [ ] A program that only reads characters (like the shell) never drains the
+      raw event queue, so it stays full (64 events). Consider an option to
+      disable the raw queue or drop the oldest entries.
+- [ ] `limine.conf` hardcodes `1280x800x32`; there is no mode-selection menu
+      or per-user configuration.
+- [ ] No handling of hardware-level critical errors (MCE, watchdog).
 
 ## License
 

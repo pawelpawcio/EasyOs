@@ -4,7 +4,8 @@
  * The driver polls the status register instead of using IRQ14, so it works
  * before any IDT or PIC setup. It supports one or two disks (master/slave),
  * 512-byte sectors and LBA28 addressing, which covers disks up to 128 GiB.
- * Only reads are implemented; the filesystem layer is read-only.
+ * Both reads and writes are implemented (PIO, LBA28), with an explicit
+ * FLUSH CACHE hook used by block_flush().
  */
 #include <easyos/ata.h>
 #include <easyos/cpu.h>
@@ -30,6 +31,8 @@
 #define ATA_SR_ERR  0x01
 
 #define ATA_CMD_READ_SECTORS  0x20
+#define ATA_CMD_WRITE_SECTORS 0x30
+#define ATA_CMD_CACHE_FLUSH   0xE7
 #define ATA_CMD_IDENTIFY      0xEC
 
 #define ATA_MAX_LBA28 0x0FFFFFFFu
@@ -50,8 +53,8 @@ static void ata_delay(void) {
     (void)inb(ATA_PRIMARY_CTRL);
 }
 
-static bool ata_wait_not_busy(void) {
-    for (uint32_t spin = 0; spin < 1000000u; spin++) {
+static bool ata_wait_not_busy_limit(uint32_t spins) {
+    for (uint32_t spin = 0; spin < spins; spin++) {
         uint8_t status = ata_status();
         if (status == 0xFFu) {
             return false; /* floating bus: no controller */
@@ -62,6 +65,10 @@ static bool ata_wait_not_busy(void) {
         cpu_pause();
     }
     return false;
+}
+
+static bool ata_wait_not_busy(void) {
+    return ata_wait_not_busy_limit(1000000u);
 }
 
 static bool ata_wait_drq(void) {
@@ -202,6 +209,77 @@ static bool ata_read(struct block_device *device, uint64_t lba, uint32_t count,
     return true;
 }
 
+static bool ata_flush(struct block_device *device) {
+    if (device == NULL) {
+        return false;
+    }
+    uint8_t slave = (uint8_t)(uintptr_t)device->context;
+    if (!ata_wait_not_busy()) {
+        return false;
+    }
+    ata_select(slave, 0);
+    ata_delay();
+    outb(ATA_PRIMARY_IO + ATA_REG_COMMAND, ATA_CMD_CACHE_FLUSH);
+    ata_delay();
+    /* FLUSH CACHE waits for the host to commit dirty data, which can take
+     * much longer than a normal command on a slow or large disk. */
+    if (!ata_wait_not_busy_limit(200000000u)) {
+        return false;
+    }
+    uint8_t status = ata_status();
+    return (status & (ATA_SR_ERR | ATA_SR_DF)) == 0;
+}
+
+static bool ata_write(struct block_device *device, uint64_t lba, uint32_t count,
+                      const void *buffer) {
+    if (device == NULL || buffer == NULL) {
+        return false;
+    }
+    uint8_t slave = (uint8_t)(uintptr_t)device->context;
+    const uint8_t *source = (const uint8_t *)buffer;
+
+    while (count > 0) {
+        if (lba > ATA_MAX_LBA28) {
+            return false;
+        }
+        uint32_t batch = count > 255u ? 255u : count;
+
+        if (!ata_wait_not_busy()) {
+            return false;
+        }
+        ata_select(slave, (uint32_t)lba);
+        outb(ATA_PRIMARY_IO + ATA_REG_SECCOUNT, (uint8_t)batch);
+        outb(ATA_PRIMARY_IO + ATA_REG_LBA_LO, (uint8_t)(lba & 0xFFu));
+        outb(ATA_PRIMARY_IO + ATA_REG_LBA_MID, (uint8_t)((lba >> 8) & 0xFFu));
+        outb(ATA_PRIMARY_IO + ATA_REG_LBA_HI, (uint8_t)((lba >> 16) & 0xFFu));
+        outb(ATA_PRIMARY_IO + ATA_REG_COMMAND, ATA_CMD_WRITE_SECTORS);
+
+        for (uint32_t sector = 0; sector < batch; sector++) {
+            ata_delay();
+            if (!ata_wait_drq()) {
+                return false;
+            }
+            for (size_t word = 0; word < 256; word++) {
+                uint16_t value = (uint16_t)((uint16_t)source[word * 2]
+                              | ((uint16_t)source[word * 2 + 1] << 8));
+                outw(ATA_PRIMARY_IO + ATA_REG_DATA, value);
+            }
+            source += 512;
+            if (!ata_wait_not_busy()) {
+                return false;
+            }
+            uint8_t status = ata_status();
+            if ((status & (ATA_SR_ERR | ATA_SR_DF)) != 0) {
+                return false;
+            }
+        }
+
+        lba += batch;
+        count -= batch;
+    }
+    return true;
+}
+
 bool ata_init(void) {
     static const char *const names[2] = { "ata0", "ata1" };
     g_disk_count = 0;
@@ -219,7 +297,8 @@ bool ata_init(void) {
         device->sector_size = 512;
         device->sector_count = sectors;
         device->read = ata_read;
-        device->write = NULL;
+        device->write = ata_write;
+        device->flush = ata_flush;
         device->context = (void *)(uintptr_t)(unsigned)drive;
 
         for (size_t i = 0; i < sizeof(model); i++) {

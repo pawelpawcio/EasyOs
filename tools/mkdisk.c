@@ -17,8 +17,10 @@
  *   mkdisk build\disk.img
  *   mkdisk build\disk.img C:\Users\me\Documents\easyos-files 32
  *
- * The kernel driver only reads short 8.3 names, so long names are truncated
- * and made unique with a "~N" suffix.
+ * This host tool still writes uppercase 8.3 short names so the layout stays
+ * simple: long names are truncated and made unique with a "~N" suffix. The
+ * in-kernel FAT driver reads both 8.3 names and VFAT long file names and can
+ * create long names itself.
  */
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS

@@ -81,6 +81,9 @@ static void print_help(void) {
     console_write_line("  events          drain and print raw key events (arrows, F-keys, ...)");
     console_write_line("  colors          print the console colour palette");
     console_write_line("  disk            ATA disks and mounted FAT filesystem information");
+    console_write_line("  format [label]  format the first ATA disk (MBR + FAT16) and mount it");
+    console_write_line("  install         write EasyOs boot files + Limine BIOS boot code to the disk");
+    console_write_line("  setup [label]   format the first ATA disk, then install EasyOs on it");
     console_write_line("  ls [path]       list a FAT directory (default: root)");
     console_write_line("  cat <file>      print a file from the FAT disk");
     console_write_line("  tasks           show ideas for what to implement next");
@@ -112,10 +115,11 @@ static void print_info(void) {
 
     if (g_fs_ready) {
         struct block_device *disk = fs_device();
-        console_printf("Filesystem : %s on %s, %llu KiB total, %llu KiB free\n",
+        console_printf("Filesystem : %s on %s, %llu KiB total, %llu KiB free%s\n",
                        fs_type(), disk != NULL ? disk->name : "?",
                        (unsigned long long)(fs_total_bytes() / 1024u),
-                       (unsigned long long)(fs_free_bytes() / 1024u));
+                       (unsigned long long)(fs_free_bytes() / 1024u),
+                       fs_is_read_only() ? ", read-only" : "");
     } else {
         console_write_line("Filesystem : not mounted (attach a disk with run.bat shell disk)");
     }
@@ -185,26 +189,75 @@ static void print_disk(void) {
             continue;
         }
         const char *model = ata_model(i);
-        console_printf("  %s: %s%s%llu KiB (%llu sectors of 512 bytes), read-only\n",
+        console_printf("  %s: %s%s%llu KiB (%llu sectors of 512 bytes), %s\n",
                        device->name,
                        model[0] != '\0' ? model : "unknown model",
                        model[0] != '\0' ? ", " : "",
                        (unsigned long long)(block_size_bytes(device) / 1024u),
-                       (unsigned long long)device->sector_count);
+                       (unsigned long long)device->sector_count,
+                       block_is_read_only(device) ? "read-only" : "read/write");
     }
 
     if (fs_is_mounted()) {
         struct block_device *device = fs_device();
-        console_printf("Mounted: %s on %s\n", fs_type(),
-                       device != NULL ? device->name : "?");
+        console_printf("Mounted: %s on %s%s\n", fs_type(),
+                       device != NULL ? device->name : "?",
+                       fs_is_read_only() ? " (read-only)" : " (read/write)");
         console_printf("  total : %llu KiB\n",
                        (unsigned long long)(fs_total_bytes() / 1024u));
         console_printf("  free  : %llu KiB\n",
                        (unsigned long long)(fs_free_bytes() / 1024u));
-        console_write_line("The FAT driver is read-only and uses 8.3 short names.");
+        console_write_line("The FAT driver reads 8.3 and VFAT long names and can create files.");
     } else {
         console_write_line("No FAT filesystem mounted.");
         console_write_line("Attach a disk image with: run.bat shell disk");
+    }
+    console_write_line("Commands: format [label], install, setup [label], ls [path], cat <file>");
+}
+
+static bool format_first_disk(const char *label) {
+    if (ata_disk_count() <= 0) {
+        console_write_line("No ATA disk found. Attach one with: run.bat shell disk");
+        return false;
+    }
+    struct block_device *disk = ata_disk(0);
+    console_printf("Formatting %s (%llu KiB): MBR + FAT16 partition at LBA 2048...\n",
+                   disk->name,
+                   (unsigned long long)(block_size_bytes(disk) / 1024u));
+    if (!fs_format(disk, label)) {
+        g_fs_ready = fs_is_mounted();
+        console_write_line("Format failed (disk is smaller than 4 MiB or read-only).");
+        return false;
+    }
+    g_fs_ready = fs_is_mounted();
+    struct block_device *mounted = fs_device();
+    console_printf("Formatted: %s on %s, %llu KiB total, %llu KiB free.\n",
+                   fs_type(), mounted != NULL ? mounted->name : "?",
+                   (unsigned long long)(fs_total_bytes() / 1024u),
+                   (unsigned long long)(fs_free_bytes() / 1024u));
+    return true;
+}
+
+static void install_first_disk(void) {
+    if (ata_disk_count() <= 0) {
+        console_write_line("No ATA disk found. Attach one with: run.bat shell disk");
+        return;
+    }
+    struct block_device *disk = ata_disk(0);
+    console_write_line("Installing EasyOs boot files and Limine BIOS boot code...");
+    if (!easyos_install(disk)) {
+        g_fs_ready = fs_is_mounted();
+        console_printf("Install failed: %s\n", easyos_install_error());
+        return;
+    }
+    g_fs_ready = fs_is_mounted();
+    console_printf("Installed EasyOs on %s. Boot it from disk with: run.bat bootdisk\n",
+                   disk->name);
+}
+
+static void setup_first_disk(const char *label) {
+    if (format_first_disk(label)) {
+        install_first_disk();
     }
 }
 
@@ -271,6 +324,10 @@ static void print_cat(const char *path) {
 
 static void print_tasks(void) {
     console_write_line("Suggested next steps:");
+    console_write_line("  [x] FAT16 format + file/directory writes from inside the kernel");
+    console_write_line("  [x] install EasyOs boot files on the disk (BIOS + UEFI layout)");
+    console_write_line("  [ ] boot the installed disk under OVMF (UEFI) as well as BIOS");
+    console_write_line("  [ ] rename, delete and subdirectory removal in the FAT driver");
     console_write_line("  [ ] USB HID / xHCI keyboard driver");
     console_write_line("  [ ] migrate keyboard IRQ to IOAPIC + base revision 6");
     console_write_line("  [ ] PIT/APIC timer, sleep and ticks");
@@ -302,6 +359,12 @@ static void execute_command(const char *line) {
         print_colors();
     } else if (command_is(line, "disk") || command_is(line, "disks") || command_is(line, "mount")) {
         print_disk();
+    } else if (command_is(line, "format") || command_is(line, "fmt")) {
+        (void)format_first_disk(command_argument(line));
+    } else if (command_is(line, "install")) {
+        install_first_disk();
+    } else if (command_is(line, "setup")) {
+        setup_first_disk(command_argument(line));
     } else if (command_is(line, "ls") || command_is(line, "dir")) {
         print_ls(command_argument(line));
     } else if (command_is(line, "cat") || command_is(line, "type")) {
@@ -342,12 +405,14 @@ static void print_banner(void) {
     console_printf("  Keyboard   : PS/2 %s\n", keyboard_is_ready() ? "ready (IRQ1 + polling fallback, US layout)" : "NOT DETECTED");
     if (g_fs_ready) {
         struct block_device *disk = fs_device();
-        console_printf("  Filesystem : %s on %s (%llu KiB free, read-only)\n",
+        console_printf("  Filesystem : %s on %s (%llu KiB free%s)\n",
                        fs_type(), disk != NULL ? disk->name : "?",
-                       (unsigned long long)(fs_free_bytes() / 1024u));
+                       (unsigned long long)(fs_free_bytes() / 1024u),
+                       fs_is_read_only() ? ", read-only" : "");
     } else {
         console_write_line("  Filesystem : not mounted (use 'run.bat shell disk' for a disk)");
     }
+    console_write_line("  Disk tools : format [label], install, setup [label] (then run.bat bootdisk)");
     console_write_line("  Type 'help' to list commands.");
     console_putc('\n');
 }

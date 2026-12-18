@@ -6,9 +6,10 @@ framebuffer text console, a PS/2 keyboard driver with both polling and
 interrupt support, a line editor, and a compact input layer, so a minimal
 kernel can be written in just a few lines of C.
 
-EasyOs is a library and starter kit, not a complete operating system: it does
-not impose a scheduler, memory manager or file system. You keep full control
-of your kernel and link only the helpers you need.
+EasyOs is a library and starter kit, not a complete operating system: it
+does not impose a scheduler or memory manager, and you keep full control of
+your kernel and link only the helpers you need. The optional FAT + ATA
+library can also format a disk and install the running system onto it.
 
 ```c
 #include <easyos/easyos.h>
@@ -54,15 +55,21 @@ setup is needed for it to work.
   layer. The library also supplies the Limine framebuffer request, base
   revision tag and request markers, so your kernel needs no Limine
   boilerplate.
-- **FAT filesystem + ATA disk** - read-only FAT12/FAT16/FAT32 driver with
-  path lookup, directory listing and whole-file reads, plus a polling ATA PIO
-  block driver for the primary IDE bus. No heap: you pass the entry array and
-  the file buffer.
+- **FAT filesystem + ATA disk** - writable FAT12/FAT16/FAT32 driver with
+  path lookup, directory listing, whole-file reads, directory creation and
+  file writing/replacement, 8.3 and VFAT long file names, MBR partition
+  mounting and `fs_format()` (MBR + FAT16 partition). The polling ATA PIO
+  driver supports reads, writes and cache flush. No heap: you pass the entry
+  array and the file buffer.
+- **Disk installation** - `easyos_install()` writes the running kernel, Limine
+  configuration, BIOS stage, UEFI loader and BIOS boot code to a formatted
+  disk, so the system boots directly from that disk in BIOS or UEFI QEMU.
 - **No heap, no libc** - all buffers are static or supplied by Limine, and
   the library builds with `-nostdlib`.
 - **Example build scripts** - `build.bat` builds `libeasyos.a`, three
-  bootable hybrid BIOS + UEFI ISO images, a small host tool
-  (`tools/mkdisk.c`) and a FAT16 demo disk image with Clang/LLD and `xorriso`.
+  bootable hybrid BIOS + UEFI ISO images, host tools (`tools/mkdisk.c`,
+  `tools/mkboot.c`), a FAT16 demo disk image and `build/limine-bios.bin`
+  with Clang/LLD and `xorriso`.
 
 ## Repository layout
 
@@ -73,9 +80,10 @@ setup is needed for it to work.
 │  ├─ console.h             Framebuffer console + high-level input helpers
 │  ├─ input.h               Input queues, events and line editor
 │  ├─ keyboard.h            PS/2 keyboard driver
-│  ├─ block.h               Generic block device interface
-│  ├─ ata.h                 ATA PIO driver (primary IDE bus, read-only)
-│  ├─ fs.h                  Read-only FAT filesystem API
+│  ├─ block.h               Generic block device interface (read/write/flush)
+│  ├─ ata.h                 ATA PIO driver (primary IDE bus, read/write/flush)
+│  ├─ fs.h                  FAT filesystem API: mount, read/write, format
+│  ├─ install.h             Install the running system onto a disk
 │  ├─ string.h              Freestanding string/memory routines
 │  └─ cpu.h                 Inline port I/O and interrupt helpers
 ├─ lib/
@@ -84,11 +92,12 @@ setup is needed for it to work.
 │  ├─ input/input.c         Raw event queue, cooked char queue, line editor
 │  ├─ keyboard/ps2.c        i8042 / PS/2 keyboard driver
 │  ├─ block/block.c         Bounds-checked block_read / block_write helpers
-│  ├─ block/ata.c           ATA PIO disk driver (LBA28, polling)
-│  ├─ fs/fat.c              FAT12/FAT16/FAT32 read-only driver
+│  ├─ block/ata.c           ATA PIO disk driver (LBA28, polling, flush)
+│  ├─ fs/fat.c              FAT12/FAT16/FAT32 driver, LFN, writes and format
 │  ├─ string/string.c       memset, memcpy, strlen, ...
 │  ├─ easyos/easyos.c       easyos_init()
 │  ├─ easyos/limine.c       Limine requests, markers and the C _start entry point
+│  ├─ easyos/install.c      easyos_install(): boot files + Limine BIOS boot code
 │  └─ easyos/linker.ld      Shared Limine ELF linker script (VMA 0xffffffff80000000)
 ├─ examples/
 │  ├─ README.md             Notes about the examples
@@ -102,7 +111,8 @@ setup is needed for it to work.
 │     ├─ interrupts.h
 │     └─ isr.S              Interrupt stubs for the shell example
 ├─ tools/
-│  └─ mkdisk.c              Host tool: creates FAT16 disk images (demo or folder)
+│  ├─ mkdisk.c              Host tool: creates FAT16 disk images (demo or folder)
+│  └─ mkboot.c              Host tool: generates build\limine-bios.bin
 ├─ third_party/README.md    Where to download Limine (files are not committed)
 ├─ limine.conf              Limine configuration copied to the ISO
 ├─ build.bat                Build libraries, examples and ISO images
@@ -125,8 +135,8 @@ The build scripts are `.bat` files for Windows (`cmd.exe`), so no `make`,
 | Limine binaries + `limine.h` | Bootloader and protocol header | `third_party\limine\` (downloaded separately, see below) |
 | QEMU (`qemu-system-x86_64`) | Optional, for `run.bat` | `PATH`, then `%ProgramFiles%\qemu\qemu-system-x86_64.exe` |
 
-`tools/mkdisk.c` is a host program compiled by the same Clang found above;
-no extra toolchain is needed for it.
+`tools/mkdisk.c` and `tools/mkboot.c` are host programs compiled by the same
+Clang found above; no extra toolchain is needed for them.
 
 ## Getting Limine
 
@@ -152,8 +162,9 @@ Extract the archive and copy these files into `third_party/limine/`:
 
 `BOOTX64.EFI`, `limine-bios.sys`, `limine-bios-cd.bin` and
 `limine-uefi-cd.bin` are copied onto every ISO. `limine.exe` is the host
-tool used by `build.bat` to install the Limine BIOS boot code
-(`limine.exe bios-install`).
+tool used by `build.bat` to install the Limine BIOS boot code into the ISOs
+(`limine.exe bios-install`), and by `build\mkboot.exe` to generate the BIOS
+disk boot blob `build\limine-bios.bin`.
 
 ### 2. Limine protocol header
 
@@ -194,18 +205,21 @@ The script performs a clean build:
 
 1. Compiles the libraries in `lib/` and archives them into
    `build/libeasyos.a` (`string`, `console`, `input`, `keyboard`, `block`,
-   `ata`, `fat`, `easyos`, `limine`).
-2. Compiles `examples/minimal/main.c`, links `build/easyos.elf` with the
+   `ata`, `fat`, `easyos`, `limine`, `install`).
+2. Compiles the host tools with Clang: `build/mkdisk.exe` creates the
+   16 MiB FAT16 demo disk `build/disk.img`, and `build/mkboot.exe` runs
+   `limine.exe bios-install` on a scratch image to generate
+   `build/limine-bios.bin` (Limine MBR boot code + BIOS stage 2), which
+   `easyos_install()` embeds in the installed disk.
+3. Compiles `examples/minimal/main.c`, links `build/easyos.elf` with the
    library's shared linker script `lib/easyos/linker.ld`, creates
-   `easyos.iso` with `xorriso` (using the Limine files and `limine.conf`) and
-   installs the BIOS boot code with `limine.exe bios-install`.
-3. Compiles `examples/files/main.c` and builds `build/files.iso` the same
+   `easyos.iso` with `xorriso` (using the Limine files, `limine.conf` and
+   `build/limine-bios.bin`) and installs the BIOS boot code with
+   `limine.exe bios-install`.
+4. Compiles `examples/files/main.c` and builds `build/files.iso` the same
    way.
-4. Compiles `examples/shell/` (the shell demo plus its example IDT/PIC code)
+5. Compiles `examples/shell/` (the shell demo plus its example IDT/PIC code)
    and builds `build/shell.iso` the same way.
-5. Compiles `tools/mkdisk.c` with Clang in host mode into
-   `build/mkdisk.exe` and runs it to create the 16 MiB FAT16 demo disk
-   `build/disk.img`.
 
 Outputs:
 
@@ -219,6 +233,8 @@ Outputs:
 | `build/shell.elf` | Shell example kernel |
 | `build/shell.iso` | Hybrid BIOS + UEFI ISO of the shell example |
 | `build/mkdisk.exe` | Host tool that creates FAT16 disk images |
+| `build/mkboot.exe` | Host tool that generates the Limine BIOS disk boot blob |
+| `build/limine-bios.bin` | Limine BIOS boot blob used by `easyos_install()` |
 | `build/disk.img` | 16 MiB FAT16 demo disk (`HELLO.TXT`, `README.TXT`, `DOCS/`, `EMPTY/`) |
 
 ### Making your own disk image
@@ -236,6 +252,8 @@ The size is optional and must be 9..127 MiB. File names are converted to
 uppercase 8.3 short names (longer names are truncated and collisions get a
 `~1`, `~2`, ... suffix), subfolders become directories and hidden files are
 skipped. The result is a raw, unpartitioned FAT16 volume (no MBR or GPT).
+The tool still writes simple 8.3 names; the in-kernel FAT driver also reads
+VFAT long names and creates them when writing files.
 
 Other commands:
 
@@ -253,12 +271,38 @@ keyboard:
 run.bat             :: minimal example (easyos.iso), no disk
 run.bat files       :: filesystem example (build\files.iso) + build\disk.img
 run.bat shell       :: shell example (build\shell.iso), no disk
-run.bat shell disk  :: shell example + build\disk.img (ls, cat, disk work)
+run.bat shell disk  :: shell example + build\disk.img (format / install / setup)
 run.bat disk        :: minimal example + build\disk.img
+run.bat bootdisk    :: boot the installed build\disk.img directly (no ISO)
 ```
 
 `disk` attaches `build\disk.img` as a raw IDE disk on the primary master
 (`-drive file=build\disk.img,format=raw,if=ide,index=0,media=disk`).
+
+### Installing EasyOs on a disk
+
+EasyOs can format a disk and install itself on it from the running shell:
+
+```
+run.bat shell disk
+```
+
+At the `easyos>` prompt type `setup` (or `format MYLABEL` followed by
+`install`). `format` writes an MBR and a FAT16 partition starting at LBA 2048
+(1 MiB), mounts it as `ata0p1`, and `install` writes the boot files and the
+Limine BIOS boot code. The shell then reports that the system is installed.
+Close QEMU and boot the installed disk without any ISO:
+
+```
+run.bat bootdisk
+```
+
+`run.bat bootdisk` deliberately does not rebuild, so the installed
+`build\disk.img` is preserved. The installed disk boots in BIOS and UEFI
+QEMU, mounts its FAT16 partition as `ata0p1`, and `install` can be run again
+from the installed system to refresh the boot files. A 16 MiB disk is enough
+for the demo; disks from 4 MiB up to 128 GiB are supported (`format` uses a
+FAT16 partition covering at most the first ~2 GiB on larger disks).
 
 Manual BIOS boot:
 
@@ -280,6 +324,13 @@ qemu-system-x86_64 -M pc -m 512M -cdrom build\shell.iso -boot d -vga std ^
   -drive file=my.img,format=raw,if=ide,index=0,media=disk
 ```
 
+Manual BIOS boot of an installed disk with no ISO:
+
+```
+qemu-system-x86_64 -M pc -m 512M -boot c -vga std ^
+  -drive file=build\disk.img,format=raw,if=ide,index=0,media=disk
+```
+
 Manual UEFI boot with OVMF (the NVRAM file must be writable, so use a copy
 of `edk2-i386-vars.fd`):
 
@@ -288,6 +339,10 @@ qemu-system-x86_64 -M q35 -m 512M -cdrom easyos.iso -boot d -vga std ^
   -drive if=pflash,format=raw,readonly=on,file="%ProgramFiles%\qemu\share\edk2-x86_64-code.fd" ^
   -drive if=pflash,format=raw,file=edk2-x86_64-vars.fd
 ```
+
+For an installed disk under UEFI, use the same two pflash drives with
+`-drive file=build\disk.img,format=raw,if=ide,index=0,media=disk` and no
+CD-ROM or `-boot d`.
 
 ## Quick start: your first kernel
 
@@ -374,7 +429,10 @@ remap the legacy 8259 PIC to vectors `0x20..0x2F` and unmask IRQ1. This
 shows the hardware interrupt path working alongside the polling fallback.
 The shell demo is built into `build/shell.iso` (`run.bat shell`). It also
 calls `fs_init()` at startup; when a disk is attached (`run.bat shell disk`)
-the `disk`, `ls` and `cat` commands operate on the FAT filesystem.
+the `disk`, `ls`, `cat`, `format`, `install` and `setup` commands operate on
+the FAT filesystem. With `format` + `install` (or `setup`) the shell installs
+EasyOs on `build\disk.img`; `run.bat bootdisk` then boots that disk without
+an ISO.
 
 | Command | Action |
 |---------|--------|
@@ -386,6 +444,9 @@ the `disk`, `ls` and `cat` commands operate on the FAT filesystem.
 | `events`, `event` | Drain and print raw key events (arrows, F1-F12, modifiers) |
 | `colors`, `colours` | Print the console colour palette |
 | `disk`, `disks`, `mount` | ATA disks and mounted FAT filesystem information |
+| `format [label]`, `fmt` | Format the first ATA disk (MBR + FAT16 partition at LBA 2048) and mount it |
+| `install` | Write EasyOs boot files and Limine BIOS boot code to the first ATA disk |
+| `setup [label]` | Format the first ATA disk and install EasyOs on it |
 | `ls [path]`, `dir` | List a FAT directory (default: root) |
 | `cat <file>`, `type` | Print a file from the FAT disk |
 | `tasks`, `todo` | Print suggested next steps |
@@ -607,6 +668,7 @@ struct block_device {
     uint64_t sector_count;     // total addressable sectors
     block_read_fn read;
     block_write_fn write;      // NULL for read-only devices
+    block_flush_fn flush;      // optional, NULL when no flush is needed
     void *context;             // driver-private data
 };
 
@@ -614,6 +676,7 @@ bool block_read(struct block_device *device, uint64_t lba, uint32_t count,
                 void *buffer);
 bool block_write(struct block_device *device, uint64_t lba, uint32_t count,
                  const void *buffer);
+bool block_flush(struct block_device *device);
 bool block_is_read_only(const struct block_device *device);
 uint64_t block_size_bytes(const struct block_device *device);
 ```
@@ -621,13 +684,14 @@ uint64_t block_size_bytes(const struct block_device *device);
 `block_read()` and `block_write()` check the LBA range and that the buffer is
 not `NULL` before calling the driver; `block_write()` returns `false` on
 read-only devices. Sectors are numbered from 0 and are `device->sector_size`
-bytes each.
+bytes each. `block_flush()` calls the optional flush hook (for ATA it issues
+`FLUSH CACHE`) and returns `true` when the device has no flush hook.
 
 ### ATA PIO driver (`ata.h`)
 
-A polling-only driver for the legacy primary IDE bus, enough to read a disk
-image attached with QEMU's `-drive if=ide` (or real hardware in legacy IDE
-mode):
+A polling-only driver for the legacy primary IDE bus, enough to read and
+write a disk image attached with QEMU's `-drive if=ide` (or real hardware in
+legacy IDE mode):
 
 ```c
 bool ata_init(void);                  // probe primary master + slave
@@ -636,22 +700,24 @@ struct block_device *ata_disk(int index);
 const char *ata_model(int index);     // IDENTIFY model string, or ""
 ```
 
-- Uses PIO LBA28 reads with 512-byte sectors and supports disks up to
-  128 GiB (`0x0FFFFFFF` sectors); larger disks are clamped.
+- Uses PIO LBA28 reads and writes with 512-byte sectors and supports disks
+  up to 128 GiB (`0x0FFFFFFF` sectors); larger disks are clamped.
 - Handles both master and slave on the primary bus, floating bus and ATAPI
   devices (skipped), and polls the status register with timeouts; no IRQ14
   setup is needed.
 - Every `ata_init()` call re-probes the bus; `ata_disk()` returns stable
   `struct block_device` pointers (`"ata0"`, `"ata1"`).
-- Read-only: `write` is `NULL`, so `block_is_read_only()` is true. The
-  driver never issues a command that changes the disk.
+- Both `read` and `write` are implemented, and `flush` issues `FLUSH CACHE`
+  so `block_flush()` commits writes before formatting or installing returns.
+  The driver never issues a command that changes the disk until a write or
+  flush is requested.
 
 ### Filesystem (`fs.h`)
 
-A read-only FAT12/FAT16/FAT32 driver that mounts one block device and uses a
+A writable FAT12/FAT16/FAT32 driver that mounts one block device and uses a
 path-based API. No heap: directory entries and file contents are stored in
 caller-provided buffers, and the driver keeps only a few small static
-sectors/cache buffers (boot sector, FAT sector, directory sector).
+sector/cache buffers (boot sector, FAT sector, directory sector).
 
 ```c
 #define FS_MAX_NAME 64
@@ -664,12 +730,16 @@ sectors/cache buffers (boot sector, FAT sector, directory sector).
 #define FS_ATTR_ARCHIVE   0x20u
 
 struct fs_entry {
-    char name[FS_MAX_NAME];   // 8.3 name as stored, usually uppercase
+    char name[FS_MAX_NAME];   // 8.3 name or VFAT long name
     uint32_t size;            // file size in bytes (0 for directories)
     uint32_t first_cluster;   // first cluster of the file/directory
     uint8_t attributes;       // FS_ATTR_* bits
     bool is_dir;
 };
+
+bool fs_format(struct block_device *device, const char *label);
+bool fs_mkdir(const char *path);
+bool fs_write_file(const char *path, const void *data, size_t size);
 
 bool fs_init(void);
 bool fs_mount(struct block_device *device);
@@ -681,7 +751,7 @@ const char *fs_type(void);        // "FAT12", "FAT16", "FAT32" or "none"
 uint32_t fs_sector_size(void);
 uint64_t fs_total_bytes(void);
 uint64_t fs_free_bytes(void);
-bool fs_is_read_only(void);       // always true
+bool fs_is_read_only(void);
 
 bool fs_stat(const char *path, struct fs_entry *entry);
 bool fs_exists(const char *path);
@@ -691,21 +761,43 @@ bool fs_read_file(const char *path, void *buffer, size_t capacity,
 long long fs_file_size(const char *path);
 ```
 
+- `fs_format(device, label)` formats a writable 512-byte-sector disk of at
+  least 4 MiB: it writes an MBR with one active FAT16 partition (slot 0, type
+  `0x0E`, start LBA 2048 / 1 MiB), a FAT16 BPB and boot sector at LBA 2048,
+  zeroed FAT copies and root directory, flushes the cache and mounts the new
+  partition. `label` is the 11-character volume label copied to the BPB
+  (lowercase is uppercased, non-ASCII becomes `_`); `NULL` or `""` means
+  `"EASYOS"`. The cluster size is chosen automatically (sectors per cluster
+  4, 2, 1, then 8, 16, 32 or 64 as needed to fit the FAT16 cluster range).
+  Disks larger than the FAT16 limit (about 2 GiB with 32 KiB clusters) get a
+  partition covering at most the first ~2 GiB. Returns `false` on a disk
+  smaller than 4 MiB, a read-only or non-512-byte device, or a write error.
 - `fs_init()` probes the ATA disks (`ata_init()`), tries `fs_mount()` on each
   one and keeps the first device that carries a valid FAT volume. It returns
   `false` if there is no disk or no supported filesystem. `fs_mount()` can
   also be used directly with any `struct block_device`.
+- `fs_mount()` accepts a raw FAT volume at sector 0, or an MBR disk with a
+  FAT partition (types `0x01`, `0x04`, `0x06`, `0x0B`, `0x0C`, `0x0E`). On an
+  MBR disk the first such partition is mounted through a partition wrapper
+  device; `fs_device()` reports it as `<disk>p1` (for example `ata0p1`).
 - Paths are relative to the volume root (`"/"` or `""` is the root), may use
-  `/` or `\` as separators, and are matched case-insensitively. Paths are
-  limited to `FS_MAX_PATH` bytes.
-- Only classic 8.3 short names are returned and matched. Long file name
-  (VFAT LFN) entries are skipped; on a disk with long names, use the
-  generated 8.3 alias (for example `LONGFI~1.TXT`). Volume labels, deleted
-  entries and the `.`/`..` entries are filtered out of `fs_list()`.
+  `/` or `\` as separators, and are matched case-insensitively for both 8.3
+  and VFAT long names. Paths are limited to `FS_MAX_PATH` bytes.
+- `fs_list()` returns long file names when a VFAT LFN entry is present (and
+  the 8.3 name otherwise). `fs_entry.name` holds up to `FS_MAX_NAME - 1`
+  characters (longer names are truncated in listings; lookup still handles
+  full long names up to 255 characters). Volume labels, deleted entries and
+  the `.`/`..` entries are filtered out of `fs_list()`.
 - `fs_list(path, entries, max_entries)` writes up to `max_entries` entries
   into `entries` and returns the total number of entries in the directory
   (which may be larger than `max_entries`), or `-1` if the path is missing
   or not a directory. Passing `max_entries = 0` counts entries only.
+- `fs_mkdir(path)` creates one directory; its parent must already exist.
+  `fs_write_file(path, data, size)` creates a file or replaces the contents
+  of an existing non-directory file, allocating/freeing the cluster chain as
+  needed. Names that do not fit 8.3 are stored with VFAT long file name
+  entries plus a generated `~N` 8.3 alias. Both operations flush the disk
+  before returning. There is no delete, rename or truncate/append API yet.
 - `fs_read_file()` reads the whole file. On success it sets `*out_size` to
   the file size and returns `true`. If the file is larger than `capacity`,
   it copies the first `capacity` bytes, sets `*out_size` to the full size
@@ -715,11 +807,46 @@ long long fs_file_size(const char *path);
   moment on large volumes, and returns 0 on error.
 - The volume must use 512-byte logical sectors (the ATA driver always does)
   and a supported cluster size. The driver validates the BPB, requires the
-  data region to look like FAT12, FAT16 or FAT32, uses the first FAT copy and
-  never writes to the device. `fs_is_read_only()` is always `true`.
+  data region to look like FAT12, FAT16 or FAT32, reads and updates the FAT
+  copies and mounts volumes read-only when the device has no write hook.
+  `fs_is_read_only()` is `true` when nothing is mounted or the mounted
+  device has no write hook.
 - The FAT and directory readers cache one sector each, so sequential
   directory scans and file reads are reasonably quick even though the ATA
   driver is PIO-based.
+
+### Disk installation (`install.h`)
+
+```c
+bool easyos_install(struct block_device *device);
+const char *easyos_install_error(void);
+```
+
+`easyos_install(device)` installs the running EasyOs system onto a whole
+disk formatted by `fs_format()`:
+
+- It gets the payload from Limine modules loaded from `limine.conf`: the
+  running kernel ELF (`easyos-kernel`), `limine.conf` (`limine-conf`),
+  `limine-bios.sys` (`limine-bios-sys`), the BIOS boot blob
+  `limine-bios.bin` (`limine-bios-boot`) and `BOOTX64.EFI` (`uefi-loader`).
+  Modules are matched by `module_string` tag first, then by path suffix.
+- It mounts the disk's FAT partition, creates `/boot`, `/boot/limine`,
+  `/EFI` and `/EFI/BOOT`, and writes `/boot/easyos.elf`,
+  `/boot/limine/limine.conf`, `/boot/limine/limine-bios.sys`,
+  `/boot/limine/limine-bios.bin` and `/EFI/BOOT/BOOTX64.EFI`.
+- It installs the Limine BIOS boot code from `limine-bios.bin` (generated by
+  `tools/mkboot.c` with `limine.exe bios-install`): the first 440 bytes go
+  to the MBR at LBA 0 (only the boot code is replaced; the partition table
+  and `0x55AA` signature are preserved) and the BIOS stage 2 is written
+  starting at LBA 8. It flushes the disk before returning `true`.
+- A raw FAT volume without an MBR partition table is rejected so the boot
+  code cannot overwrite a BPB boot sector, as is a disk without the expected
+  modules or a read-only device. `easyos_install_error()` returns a
+  human-readable reason for the last failure (never `NULL`).
+
+Because the same files are listed as Limine modules, `install` also works
+from an already installed disk to refresh the boot files. The resulting disk
+boots in BIOS and UEFI QEMU without an ISO (`run.bat bootdisk`).
 
 ## Using EasyOs in your own kernel
 
@@ -752,6 +879,28 @@ long long fs_file_size(const char *path);
    `build.bat` copies `limine.conf` to `/boot/limine/limine.conf` on the ISO,
    puts the kernel at `/boot/easyos.elf`, the Limine files under
    `/boot/limine/`, and `BOOTX64.EFI` under `/EFI/BOOT/`.
+
+   To use `easyos_install()` (the shell's `install` / `setup` commands),
+   list the files it needs as Limine modules in `limine.conf`:
+
+   ```conf
+       module_path: boot():/boot/easyos.elf
+       module_string: easyos-kernel
+       module_path: boot():/boot/limine/limine.conf
+       module_string: limine-conf
+       module_path: boot():/boot/limine/limine-bios.sys
+       module_string: limine-bios-sys
+       module_path: boot():/boot/limine/limine-bios.bin
+       module_string: limine-bios-boot
+       module_path: boot():/EFI/BOOT/BOOTX64.EFI
+       module_string: uefi-loader
+   ```
+
+   The `module_string` line tags the preceding module; `easyos_install()`
+   matches those tags (falling back to path suffixes), so the same
+   configuration works when booted from the ISO or from an installed disk.
+   `build.bat` also generates `build/limine-bios.bin` (the Limine BIOS boot
+   blob) with `tools/mkboot.c` and copies it into the ISO.
 
 ## Technical notes
 
@@ -793,8 +942,18 @@ long long fs_file_size(const char *path);
   shell example, the stack) are static or supplied by Limine.
 - **ISO layout**: `/boot/limine/limine.conf`, `/boot/limine/limine-bios.sys`,
   `/boot/limine/limine-bios-cd.bin`, `/boot/limine/limine-uefi-cd.bin`,
-  `/boot/easyos.elf`, `/EFI/BOOT/BOOTX64.EFI`. The ISO is hybrid, so it boots
-  from CD-ROM in BIOS and UEFI (OVMF) QEMU.
+  `/boot/limine/limine-bios.bin`, `/boot/easyos.elf`,
+  `/EFI/BOOT/BOOTX64.EFI`. The ISO is hybrid, so it boots from CD-ROM in BIOS
+  and UEFI (OVMF) QEMU.
+- **Installed disk layout**: MBR at LBA 0 (active partition slot 0, type
+  `0x0E`, start LBA 2048 / 1 MiB); Limine BIOS stage 2 at LBA 8..58 and the
+  Limine MBR boot code in bytes 0..439 of LBA 0; FAT16 partition with its BPB
+  at LBA 2048 and files `/boot/easyos.elf`, `/boot/limine/limine.conf`,
+  `/boot/limine/limine-bios.sys`, `/boot/limine/limine-bios.bin`,
+  `/EFI/BOOT/BOOTX64.EFI`. `build/limine-bios.bin` is generated at build time
+  by running `limine.exe bios-install` on a scratch image in `tools/mkboot.c`
+  and extracting the boot code (`[0..440)`) and stage 2 (from offset
+  `0x1000`).
 
 ## Known limitations
 
@@ -811,18 +970,21 @@ long long fs_file_size(const char *path);
   APIC/IOAPIC; no SMP support.
 - `halt` in the shell example stops the CPU but does not power off the
   machine (no ACPI poweroff); close the emulator window.
-- Filesystem support is read-only and limited to FAT12/FAT16/FAT32 with
-  8.3 short names: no long file names (LFN is skipped), no writes, no
-  create/delete, no VFAT/exFAT/NTFS/ext2, no partition tables (the FAT volume
-  must start at sector 0 of the disk), and no ISO 9660 reading from the boot
-  CD.
+- Filesystem support is writable FAT12/FAT16/FAT32 with 8.3 and VFAT long
+  file names, but there is no delete, rename, truncate/append or directory
+  removal API, and replacing a file is not atomic (the old entry is removed
+  before the new data is written). Formatting and installation create a FAT16
+  volume with an MBR partition at LBA 2048 only: no GPT, no multiple
+  partitions, no exFAT/NTFS/ext2, and no ISO 9660 reading from the boot CD.
+  Write/create paths are tested on FAT16; FAT12/FAT32 writes use the same
+  code but are not covered by the current QEMU tests.
 - The ATA driver only handles the primary IDE bus in legacy PIO LBA28 mode
   (two disks, 512-byte sectors, up to 128 GiB), with polling and no IRQ14.
   AHCI/SATA, NVMe, USB storage, virtio-blk and ATAPI/optical drives are not
   supported.
 - No heap: the FAT driver uses small static caches and a fixed stack buffer
   for paths, and `fs_read_file()` reads into a caller buffer, so a file must
-  be read in one piece.
+  be read in one piece (there is no open/read/seek streaming API yet).
 
 Most of these are tracked in the [Roadmap / TODO](#roadmap--todo) section
 below, together with the larger features that could be added next.
@@ -850,7 +1012,20 @@ Tested on QEMU 11.1.94 with BIOS and UEFI (OVMF) boot:
 - FAT16 image generated from a custom source folder (nested folders, empty
   folder, spaces and long names converted to 8.3 with `~1` suffix),
 - hand-built FAT12 (1.44 MiB floppy layout) and FAT32 (40 MiB) images
-  attached as IDE disks: mounted, listed and read correctly.
+  attached as IDE disks: mounted, listed and read correctly,
+- `fs_format()` + `fs_mkdir()` + `fs_write_file()` via the shell's
+  `format` / `install` / `setup` commands: 4, 8, 16, 130 and 2500 MiB disks
+  formatted (the 2500 MiB disk gets a ~2 GiB FAT16 partition), a 3 MiB disk
+  rejected, MBR partition and FAT copies verified, installed files compared
+  byte-for-byte with the build artifacts, and VFAT long names
+  (`limine.conf`, `limine-bios.sys`, `limine-bios.bin`) listed and read,
+- BIOS boot of the installed disk alone (no ISO): mounts `FAT16` on
+  `ata0p1`, shell `info`, `disk`, `ls`, `cat` work, and running `install`
+  again from the installed system refreshes the files,
+- UEFI (OVMF) boot of the installed disk alone: the UEFI loader finds the
+  FAT16 partition and the shell works the same way,
+- error paths: `format` on a disk under 4 MiB, `install` with no disk,
+  `install` on an unformatted disk and shell commands with no filesystem.
 
 ## Roadmap / TODO
 
@@ -902,18 +1077,22 @@ promised; contributions and pull requests are welcome. The list doubles as a
       and MMIO, `mmap`/`munmap` in the kernel, NX for data.
 - [ ] **Kernel heap**: `kmalloc` / `kfree` / `krealloc` (slab or a simple
       free-list), stress tests, out-of-memory handling.
-- [ ] **Modules and command line**: Limine `module` and `cmdline` requests,
-      loading modules (future drivers or an initramfs image).
+- [ ] **More modules and command line**: Limine `cmdline` parsing, loading
+      extra Limine modules and an initramfs image (the module request already
+      carries the boot files used by `easyos_install()`).
 - [ ] **VFS and more disks**: a small VFS layer on top of `block_device`
       (open/read/seek, multiple mounts), AHCI/PCIe (SATA), NVMe and virtio-blk
-      drivers, reading the boot ISO (ISO 9660 / Limine modules), and MBR/GPT
-      partition parsing so a FAT volume on a partition can be mounted.
-- [ ] **Writable filesystem**: FAT write support (create, delete, write,
-      update FAT copies, directory allocation, LFN creation) and a small
-      journaling or copy-on-write filesystem of our own.
-- [ ] **Long file names and code pages**: parse VFAT LFN entries and expose
-      Unicode/UTF-8 names, handle OEM code pages (CP437/CP852) for 8.3
-      names, and show timestamps in `ls`.
+      drivers, reading the boot ISO (ISO 9660), GPT partition parsing and
+      multi-partition selection.
+- [x] **Writable FAT filesystem and format**: create/write/replace files and
+      directories, VFAT LFN creation, FAT12/FAT16/FAT32 entry updates, MBR +
+      FAT16 formatting and `easyos_install()` on a disk.
+- [ ] **FAT maintenance**: delete/rename, truncate/append, timestamps,
+      transactional file replacement, and write tests for FAT12/FAT32.
+- [x] **VFAT long file names (ASCII)**: read and create LFN entries with 8.3
+      aliases, so paths such as `/boot/limine/limine-bios.sys` work.
+- [ ] **Unicode names and code pages**: handle UTF-8 input and OEM code pages
+      (CP437/CP852) for 8.3 and LFN names, and show timestamps in `ls`.
 - [ ] **Streaming file API**: `fs_open` / `fs_read` / `fs_seek` / `fs_close`
       so large files do not need a single buffer, plus `fs_walk()` to visit a
       directory tree recursively.
@@ -967,7 +1146,8 @@ promised; contributions and pull requests are welcome. The list doubles as a
       positioning, clear screen/line, save/restore cursor), alternate screen
       buffer.
 - [ ] **More shell commands**: `uptime`, `meminfo`, `layout`, `font`,
-      `hexdump`, `reboot`, `history`, `sleep`, `repeat`, Tab completion.
+      `hexdump`, `rm`, `mkdir`, `write`, `reboot`, `history`, `sleep`,
+      `repeat`, Tab completion.
 - [ ] **Global shortcuts**: Ctrl+Alt+Del to reboot, Ctrl+L to clear, F1 for
       help.
 
@@ -1006,7 +1186,7 @@ promised; contributions and pull requests are welcome. The list doubles as a
 - [ ] A program that only reads characters (like the shell) never drains the
       raw event queue, so it stays full (64 events). Consider an option to
       disable the raw queue or drop the oldest entries.
-- [ ] `limine.conf` hardcodes `1280x800x32`; there is no mode-selection menu
+- [ ] **`limine.conf` hardcodes `1280x800x32`; there is no mode-selection menu
       or per-user configuration.
 - [ ] No handling of hardware-level critical errors (MCE, watchdog).
 

@@ -1,10 +1,11 @@
 /*
- * easyOs - read-only FAT12/FAT16/FAT32 filesystem.
+ * EasyOs - FAT12/FAT16/FAT32 filesystem driver with format and write support.
  *
  * The driver mounts a block device (for example an ATA disk) and exposes a
- * tiny path-based API: list a directory, look up a file, read it into memory.
- * File names use the classic 8.3 format; long file names (VFAT LFN entries)
- * are skipped, so "README.TXT" is visible but "long file name.txt" is not.
+ * tiny path-based API: list a directory, look up a file, read it into memory,
+ * create directories and files, plus format a disk as bootable FAT16.
+ * Both 8.3 names and VFAT long names are read; names that do not fit 8.3 are
+ * created with VFAT long file name entries (and an 8.3 alias).
  *
  * No heap is used: the caller supplies the entry array and the file buffer.
  */
@@ -21,7 +22,7 @@
 extern "C" {
 #endif
 
-#define FS_MAX_NAME 64
+#define FS_MAX_NAME 64           /* 8.3 or VFAT long name buffer in fs_entry */
 #define FS_MAX_PATH 256
 
 #define FS_ATTR_READ_ONLY 0x01u
@@ -40,12 +41,39 @@ struct fs_entry {
 };
 
 /*
+ * Format a whole disk with an MBR partition table (one active FAT16
+ * partition starting at LBA 2048, i.e. 1 MiB) and mount the new volume.
+ * label is written as the FAT volume label (NULL or "" means "EASYOS").
+ * The device must be writable and use 512-byte sectors. Disks under about
+ * 4 MiB are rejected; disks larger than the FAT16 limit (about 2 GiB with
+ * 32 KiB clusters) use a partition covering the first ~2 GiB.
+ * On success the formatted volume is mounted and true is returned.
+ */
+bool fs_format(struct block_device *device, const char *label);
+
+/* Create one directory; the parent must already exist. */
+bool fs_mkdir(const char *path);
+
+/*
+ * Create a file, or replace the contents of an existing file, with size
+ * bytes from data (data may be NULL when size is 0). Names longer than 8.3
+ * get VFAT long file name entries; "limine-bios.sys" works. Parent directory
+ * must exist. Returns false on a read-only volume, full disk, or if path is
+ * an existing directory.
+ */
+bool fs_write_file(const char *path, const void *data, size_t size);
+
+/*
  * Probe the ATA disks and mount the first one that carries a FAT filesystem.
  * Returns false when there is no disk or no supported filesystem.
  */
 bool fs_init(void);
 
-/* Mount a specific block device. The device must stay valid while mounted. */
+/* Mount a specific block device. The device must stay valid while mounted.
+ * A raw FAT volume at sector 0 is mounted directly; on an MBR disk with a
+ * FAT partition (types 0x01/0x04/0x06/0x0B/0x0C/0x0E) the first such
+ * partition is mounted through a partition wrapper (fs_device() reports it
+ * as "<disk>p1"). */
 bool fs_mount(struct block_device *device);
 
 void fs_unmount(void);
@@ -66,6 +94,7 @@ uint64_t fs_total_bytes(void);
  */
 uint64_t fs_free_bytes(void);
 
+/* True when no device is mounted or the mounted device has no write hook. */
 bool fs_is_read_only(void);
 
 /*

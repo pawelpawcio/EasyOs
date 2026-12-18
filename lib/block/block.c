@@ -35,6 +35,16 @@ bool block_write(struct block_device *device, uint64_t lba, uint32_t count,
     return device->write(device, lba, count, buffer);
 }
 
+bool block_flush(struct block_device *device) {
+    if (device == NULL) {
+        return false;
+    }
+    if (device->flush == NULL) {
+        return true;
+    }
+    return device->flush(device);
+}
+
 bool block_is_read_only(const struct block_device *device) {
     return device == NULL || device->write == NULL;
 }

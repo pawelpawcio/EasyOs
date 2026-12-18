@@ -11,6 +11,7 @@
 #include <easyos/cpu.h>
 #include <easyos/fs.h>
 #include <easyos/input.h>
+#include <easyos/install.h>
 #include <easyos/keyboard.h>
 #include <easyos/string.h>
 
@@ -25,6 +26,13 @@ extern "C" {
  * Limine boilerplate: #include <easyos/easyos.h> is enough.
  */
 extern volatile struct limine_framebuffer_request framebuffer_request;
+
+/*
+ * Limine module request, also defined by the library (lib/easyos/limine.c).
+ * The module_path lines in limine.conf pass the kernel ELF, Limine files and
+ * boot blob to easyos_install().
+ */
+extern volatile struct limine_module_request module_request;
 
 /*
  * One-call setup for simple programs: initialise the framebuffer console and

@@ -2,8 +2,8 @@
  * EasyOs filesystem example.
  *
  * Boots from the CD image and mounts the first ATA disk that carries a FAT
- * filesystem (read-only). build.bat generates build\disk.img with
- * tools/mkdisk.c; start it with:
+ * filesystem. build.bat generates build\disk.img with tools/mkdisk.c; start it
+ * with:
  *
  *   run.bat files
  *
@@ -60,8 +60,9 @@ void kmain(void) {
     console_printf("Mounted %s on %s\n", fs_type(), disk != NULL ? disk->name : "?");
     console_printf("  size : %llu KiB\n",
                    (unsigned long long)(fs_total_bytes() / 1024u));
-    console_printf("  free : %llu KiB (read-only)\n",
-                   (unsigned long long)(fs_free_bytes() / 1024u));
+    console_printf("  free : %llu KiB (%s)\n",
+                   (unsigned long long)(fs_free_bytes() / 1024u),
+                   fs_is_read_only() ? "read-only" : "read/write");
     console_putc('\n');
 
     print_directory("/");

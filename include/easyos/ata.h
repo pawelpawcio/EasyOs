@@ -11,7 +11,8 @@ extern "C" {
 /*
  * Probe the primary IDE bus (master and slave). Safe to call more than once;
  * every call re-probes the hardware. Returns true when at least one ATA disk
- * was found. The returned block devices are read-only (PIO LBA28 reads).
+ * was found. The returned block devices support PIO LBA28 reads and writes;
+ * their flush hook issues FLUSH CACHE via block_flush().
  */
 bool ata_init(void);
 

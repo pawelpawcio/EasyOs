@@ -2,6 +2,8 @@
 /build/
 /easyos.iso
 /iso_root/
+# Prebuilt artifacts (released as a zip, rebuilt locally with dist.bat)
+/dist/
 
 # Third-party Limine files (downloaded by the user, see third_party/README.md)
 /third_party/limine/

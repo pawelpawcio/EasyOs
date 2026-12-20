@@ -112,14 +112,59 @@ setup is needed for it to work.
 │     └─ isr.S              Interrupt stubs for the shell example
 ├─ tools/
 │  ├─ mkdisk.c              Host tool: creates FAT16 disk images (demo or folder)
-│  └─ mkboot.c              Host tool: generates build\limine-bios.bin
+│  ├─ mkboot.c              Host tool: generates build\limine-bios.bin
+│  └─ easyos.c              Host tool: the 'easyos' command line tool
+├─ dist/
+│  ├─ libeasyos.a           Prebuilt EasyOs library (installed by install.bat)
+│  └─ easyos.exe            Prebuilt 'easyos' tool (installed by install.bat)
 ├─ third_party/README.md    Where to download Limine (files are not committed)
 ├─ limine.conf              Limine configuration copied to the ISO
+├─ install.bat              Install the SDK + easyos.exe into %LOCALAPPDATA%\EasyOs
+├─ dist.bat                 Rebuild dist\ from the sources (needs clang)
 ├─ build.bat                Build libraries, examples and ISO images
 ├─ run.bat                  Build and launch QEMU
 ├─ LICENSE                  GPLv2
 └─ README.md
 ```
+
+## EasyOs CLI tool and installer
+
+`install.bat` (run once) installs everything a kernel project needs into
+`%LOCALAPPDATA%\EasyOs`:
+
+- the **prebuilt library** `lib\libeasyos.a` with its **public headers**
+  `include\easyos\*.h` next to it, plus the shared linker script
+  `lib\easyos\linker.ld`
+- **Limine** (`third_party\limine\`), downloaded from the official v12.12.0
+  release (the same files `third_party\README.md` lists)
+- the **`easyos` command** (`bin\easyos.exe`), added to your user `PATH`
+
+Afterwards, in any folder:
+
+```
+easyos doctor            check that every required tool is installed
+easyos init mykernel     create a project folder (.vscode settings + main.c)
+easyos build             build the project's main.c (like build.bat)
+easyos run [disk]        build and start QEMU (like run.bat)
+easyos run bootdisk      boot the project disk image directly (no ISO)
+```
+
+`easyos build` uses the same compiler, linker and xorriso options as
+`build.bat`, but builds the project's `main.c` (in the current folder)
+instead of the examples, and writes `build\easyos.elf` + `build\easyos.iso`.
+It also generates `build\limine-bios.bin` (like `build.bat` does) and accepts
+`easyos build clean` to remove the `build\` folder.
+
+`easyos run` accepts the `disk` and `bootdisk` flags like `run.bat`: `disk`
+attaches `disk.img` (or `build\disk.img`) from the project folder as a raw IDE
+disk, `bootdisk` boots that image directly without an ISO and without
+rebuilding.
+
+The prebuilt artifacts in `dist\` are rebuilt from the sources with
+`dist.bat` (needs clang + llvm-ar + `third_party\limine\limine.h`); run
+`install.bat` afterwards to refresh the installed SDK. Note that `build.bat`
+and `run.bat` still build the repository examples and need the repo-local
+`third_party\limine\` files described in the next sections.
 
 ## Requirements
 
@@ -140,9 +185,12 @@ Clang found above; no extra toolchain is needed for them.
 
 ## Getting Limine
 
-EasyOs does **not** include Limine in this repository. Before the first build,
-download the following files and place them in `third_party/limine/`. The
-build was tested with **Limine v12.12.0**.
+EasyOs does **not** include Limine in this repository. If you run
+`install.bat`, Limine is downloaded for you into
+`%LOCALAPPDATA%\EasyOs\third_party\limine\` and the `easyos` tool uses it from
+there. For building with `build.bat` directly, download the following files
+and place them in `third_party/limine/` before the first build. The build was
+tested with **Limine v12.12.0**.
 
 ### 1. Limine bootloader binaries
 

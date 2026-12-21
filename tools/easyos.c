@@ -5,16 +5,29 @@
  * %LOCALAPPDATA%\EasyOs\bin and adds to PATH. It provides:
  *
  *   easyos doctor             check that every required tool is installed
- *   easyos init [folder]      create a project folder (.vscode + main.c)
- *   easyos build [clean]      build the project's main.c (like build.bat)
+ *   easyos init [folder]      create a project folder (kernel\ + installer\ + .vscode)
+ *   easyos build [clean]      compile kernel\ + installer\ (like build.bat)
  *   easyos run [disk]         build + start QEMU (like run.bat)
  *   easyos run bootdisk       boot the project disk image directly
  *   easyos help | version
  *
+ * 'easyos init' splits the project into two code folders: kernel\ holds
+ * the OS kernel (the examples/minimal style program) and installer\ holds
+ * the installer, a small program with two commands: 'format' (MBR + FAT16)
+ * and 'install' (writes the kernel compiled from kernel\, the Limine files
+ * and the BIOS boot code to the disk). 'easyos build' compiles both
+ * folders into build\easyos.elf and build\installer.elf and packs
+ * build\easyos.iso, which boots the installer and carries the kernel as
+ * the Limine module "easyos-kernel"; the installer's 'install' command
+ * writes that kernel to the disk, so the installed disk boots the kernel,
+ * never the installer. Projects that still have a single main.c in the
+ * root (the old layout) keep building the old way: that kernel installs
+ * itself.
+ *
  * 'easyos build' / 'easyos run' work on the project in the current
- * directory: they need main.c there and they use the EasyOs SDK installed
- * by install.bat (prebuilt libeasyos.a, public headers, the shared linker
- * script and the Limine files under %LOCALAPPDATA%\EasyOs).
+ * directory and use the EasyOs SDK installed by install.bat (prebuilt
+ * libeasyos.a, public headers, the shared linker script and the Limine
+ * files under %LOCALAPPDATA%\EasyOs).
  *
  * Compile (host build, same flags as the other host tools):
  *   clang -O2 -Wall -Wextra -Werror tools\easyos.c -o dist\easyos.exe
@@ -31,7 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define EASYOS_VERSION "1.0.0"
+#define EASYOS_VERSION "1.1.0"
 #define PATH_BUF 1024
 #define CMD_BUF 8192
 
@@ -67,9 +80,9 @@ static const char *LIMINE_FILES[] = {
 /* Embedded templates (used by 'easyos init' and 'easyos build')               */
 /* -------------------------------------------------------------------------- */
 
-static const char TEMPLATE_MAIN_C[] =
+static const char TEMPLATE_KERNEL_MAIN_C[] =
 "/*\n"
-" * EasyOs kernel - created by 'easyos init'.\n"
+" * EasyOs kernel - created by 'easyos init' (the kernel\\ half of the project).\n"
 " *\n"
 " * Based on examples/minimal from the EasyOs library. After the one-call\n"
 " * easyos_init() the console and keyboard libraries behave like a tiny\n"
@@ -80,6 +93,9 @@ static const char TEMPLATE_MAIN_C[] =
 " * on demand. Limine's framebuffer request, request markers and the C entry\n"
 " * point (_start) all come from the library, so this file is the entire\n"
 " * kernel.\n"
+" *\n"
+" * 'easyos build' compiles this folder into the kernel that the installer\n"
+" * (installer\\main.c) writes to the disk; the installed disk boots it.\n"
 " */\n"
 "#include <easyos/easyos.h>\n"
 "\n"
@@ -102,8 +118,198 @@ static const char TEMPLATE_MAIN_C[] =
 "    }\n"
 "}\n";
 
+static const char TEMPLATE_INSTALLER_MAIN_C[] =
+"/*\n"
+" * EasyOs installer - created by 'easyos init' (the installer\\ half).\n"
+" *\n"
+" * Booted from the build ISO ('easyos build' / 'easyos run'). It is a small\n"
+" * installer with two commands:\n"
+" *\n"
+" *   format [label]   MBR + FAT16 partition on the first ATA disk\n"
+" *   install          write the kernel compiled from kernel\\, the Limine\n"
+" *                    files and the BIOS boot code to that disk\n"
+" *\n"
+" * The kernel ELF arrives as the Limine module \"easyos-kernel\" (see the\n"
+" * module_path lines of the ISO limine.conf), so 'install' always installs\n"
+" * the kernel that 'easyos build' compiled from the kernel\\ folder - never\n"
+" * this installer itself. After a successful install the installer rewrites\n"
+" * /boot/limine/limine.conf so the installed disk boots the kernel; then\n"
+" * 'easyos run bootdisk' starts it.\n"
+" */\n"
+"#include <easyos/easyos.h>\n"
+"\n"
+"/*\n"
+" * The limine.conf written to the installed disk. It boots the kernel\n"
+" * (/boot/easyos.elf) instead of this installer, and passes the same boot\n"
+" * files as modules, so a refresh install can run from the installed\n"
+" * system as well.\n"
+" */\n"
+"static const char INSTALLED_LIMINE_CONF[] =\n"
+"\"# Limine configuration of the installed EasyOs disk (written by the installer).\\n\"\n"
+"\"# It boots the kernel at /boot/easyos.elf and passes the boot files as\\n\"\n"
+"\"# modules, so the installed system can refresh itself later.\\n\"\n"
+"\"\\n\"\n"
+"\"timeout: 0\\n\"\n"
+"\"\\n\"\n"
+"\"/EasyOs\\n\"\n"
+"\"    protocol: limine\\n\"\n"
+"\"    path: boot():/boot/easyos.elf\\n\"\n"
+"\"    cmdline: console=framebuffer\\n\"\n"
+"\"    resolution: 1280x800x32\\n\"\n"
+"\"\\n\"\n"
+"\"    module_path: boot():/boot/easyos.elf\\n\"\n"
+"\"    module_string: easyos-kernel\\n\"\n"
+"\"    module_path: boot():/boot/limine/limine.conf\\n\"\n"
+"\"    module_string: limine-conf\\n\"\n"
+"\"    module_path: boot():/boot/limine/limine-bios.sys\\n\"\n"
+"\"    module_string: limine-bios-sys\\n\"\n"
+"\"    module_path: boot():/boot/limine/limine-bios.bin\\n\"\n"
+"\"    module_string: limine-bios-boot\\n\"\n"
+"\"    module_path: boot():/EFI/BOOT/BOOTX64.EFI\\n\"\n"
+"\"    module_string: uefi-loader\\n\";\n"
+"\n"
+"static void print_help(void) {\n"
+"    console_write_line(\"EasyOs installer - commands:\");\n"
+"    console_write_line(\"  help            show this help\");\n"
+"    console_write_line(\"  format [label]  format the first ATA disk (MBR + FAT16)\");\n"
+"    console_write_line(\"  install         install the kernel from the build ISO\");\n"
+"    console_write_line(\"                  onto the disk (format it first if needed)\");\n"
+"}\n"
+"\n"
+"static struct block_device *first_disk(void) {\n"
+"    if (ata_disk_count() <= 0) {\n"
+"        console_write_line(\"No ATA disk found.\");\n"
+"        console_write_line(\"Start the installer with a disk attached: easyos run disk\");\n"
+"        return NULL;\n"
+"    }\n"
+"    return ata_disk(0);\n"
+"}\n"
+"\n"
+"static void do_format(const char *label) {\n"
+"    struct block_device *disk = first_disk();\n"
+"    if (disk == NULL) {\n"
+"        return;\n"
+"    }\n"
+"    console_printf(\"Formatting %s (%llu MiB): MBR + FAT16 partition at LBA 2048...\\n\",\n"
+"                   disk->name,\n"
+"                   (unsigned long long)(block_size_bytes(disk) / (1024u * 1024u)));\n"
+"    if (!fs_format(disk, label)) {\n"
+"        console_write_line(\"Format failed: the disk is smaller than 4 MiB or read-only.\");\n"
+"        return;\n"
+"    }\n"
+"    struct block_device *mounted = fs_device();\n"
+"    console_printf(\"Formatted: %s on %s, %llu MiB free.\\n\", fs_type(),\n"
+"                   mounted != NULL ? mounted->name : \"?\",\n"
+"                   (unsigned long long)(fs_free_bytes() / (1024u * 1024u)));\n"
+"}\n"
+"\n"
+"static void do_install(void) {\n"
+"    struct block_device *disk = first_disk();\n"
+"    if (disk == NULL) {\n"
+"        return;\n"
+"    }\n"
+"    console_write_line(\"Installing the kernel from the build ISO onto the disk...\");\n"
+"    if (!easyos_install(disk)) {\n"
+"        console_printf(\"Install failed: %s\\n\", easyos_install_error());\n"
+"        console_write_line(\"Format the disk first with 'format' when it is not ready.\");\n"
+"        return;\n"
+"    }\n"
+"\n"
+"    /*\n"
+"     * easyos_install() copied the ISO's limine.conf, which boots this\n"
+"     * installer. Replace it with the conf that boots the installed kernel\n"
+"     * (fs_write_file() flushes the disk itself).\n"
+"     */\n"
+"    if (!fs_write_file(\"/boot/limine/limine.conf\", INSTALLED_LIMINE_CONF,\n"
+"                       sizeof(INSTALLED_LIMINE_CONF) - 1u)) {\n"
+"        console_write_line(\"Warning: could not rewrite /boot/limine/limine.conf.\");\n"
+"        return;\n"
+"    }\n"
+"    console_printf(\"EasyOs installed on %s. Boot it with: easyos run bootdisk\\n\",\n"
+"                   disk->name);\n"
+"}\n"
+"\n"
+"static char ascii_lower(char character) {\n"
+"    if (character >= 'A' && character <= 'Z') {\n"
+"        return (char)(character - 'A' + 'a');\n"
+"    }\n"
+"    return character;\n"
+"}\n"
+"\n"
+"/* Case-insensitive match of the first word on the line. */\n"
+"static bool command_is(const char *line, const char *name) {\n"
+"    while (*line == ' ' || *line == '\\t') {\n"
+"        line++;\n"
+"    }\n"
+"    while (*name != '\\0') {\n"
+"        if (ascii_lower(*line) != ascii_lower(*name)) {\n"
+"            return false;\n"
+"        }\n"
+"        line++;\n"
+"        name++;\n"
+"    }\n"
+"    return *line == '\\0' || *line == ' ' || *line == '\\t';\n"
+"}\n"
+"\n"
+"/* Text after the first word, with leading spaces skipped. */\n"
+"static const char *command_argument(const char *line) {\n"
+"    while (*line != '\\0' && *line != ' ' && *line != '\\t') {\n"
+"        line++;\n"
+"    }\n"
+"    while (*line == ' ' || *line == '\\t') {\n"
+"        line++;\n"
+"    }\n"
+"    return line;\n"
+"}\n"
+"\n"
+"static void execute_command(const char *line) {\n"
+"    while (*line == ' ' || *line == '\\t') {\n"
+"        line++;\n"
+"    }\n"
+"    if (*line == '\\0') {\n"
+"        return;\n"
+"    }\n"
+"    if (command_is(line, \"help\") || command_is(line, \"?\")) {\n"
+"        print_help();\n"
+"    } else if (command_is(line, \"format\") || command_is(line, \"fmt\")) {\n"
+"        do_format(command_argument(line));\n"
+"    } else if (command_is(line, \"install\")) {\n"
+"        do_install();\n"
+"    } else {\n"
+"        console_printf(\"Unknown command: '%s' (type 'help')\\n\", line);\n"
+"    }\n"
+"}\n"
+"\n"
+"void kmain(void) {\n"
+"    struct limine_framebuffer *fb = framebuffer_request.response->framebuffers[0];\n"
+"\n"
+"    easyos_init(fb);                        // console + keyboard in one call\n"
+"\n"
+"    console_clear();\n"
+"    console_set_colors(CONSOLE_COLOR_CYAN, CONSOLE_DEFAULT_BACKGROUND);\n"
+"    console_write_line(\"  easyOs installer\");\n"
+"    console_reset_colors();\n"
+"    console_write_line(\"  Booted from the build ISO. 'install' writes the kernel\");\n"
+"    console_write_line(\"  compiled from kernel\\\\ onto a formatted disk.\");\n"
+"    console_putc('\\n');\n"
+"\n"
+"    /* Mount a disk that is already formatted, so 'install' can refresh it. */\n"
+"    fs_init();\n"
+"\n"
+"    char line[128];\n"
+"    for (;;) {\n"
+"        console_set_colors(CONSOLE_COLOR_GREEN, CONSOLE_DEFAULT_BACKGROUND);\n"
+"        console_write(\"install> \");\n"
+"        console_reset_colors();\n"
+"        if (console_read_line(line, sizeof(line))) {\n"
+"            execute_command(line);\n"
+"        }\n"
+"    }\n"
+"}\n";
+
 static const char TEMPLATE_LIMINE_CONF[] =
-"# Limine configuration for an EasyOs kernel (default template of 'easyos build').\n"
+"# Limine configuration for a single-kernel EasyOs project (default template of\n"
+"# 'easyos build' for projects that still have main.c in the project root).\n"
 "# Put your own limine.conf in the project folder to override this file.\n"
 "\n"
 "# Boot the only entry automatically after 0 seconds.\n"
@@ -128,6 +334,53 @@ static const char TEMPLATE_LIMINE_CONF[] =
 "    # after module_string tags the preceding module_path, so the kernel finds\n"
 "    # every file by tag even if it was booted from a CD-ROM or an installed\n"
 "    # disk. Installing from an installed disk uses these same files again.\n"
+"    module_path: boot():/boot/easyos.elf\n"
+"    module_string: easyos-kernel\n"
+"    module_path: boot():/boot/limine/limine.conf\n"
+"    module_string: limine-conf\n"
+"    module_path: boot():/boot/limine/limine-bios.sys\n"
+"    module_string: limine-bios-sys\n"
+"    module_path: boot():/boot/limine/limine-bios.bin\n"
+"    module_string: limine-bios-boot\n"
+"    module_path: boot():/EFI/BOOT/BOOTX64.EFI\n"
+"    module_string: uefi-loader\n";
+
+/*
+ * Default limine.conf for the split kernel\ + installer\ project: the ISO
+ * boots the installer (build\installer.elf) and carries the kernel compiled
+ * from kernel\ (build\easyos.elf) as the Limine module "easyos-kernel",
+ * which the installer's 'install' command writes to the disk.
+ */
+static const char TEMPLATE_LIMINE_CONF_SPLIT[] =
+"# Limine configuration for an EasyOs build ISO (default template of 'easyos build').\n"
+"# The ISO boots the installer (installer\\main.c compiled to build\\installer.elf);\n"
+"# the kernel compiled from kernel\\ is passed to it as the Limine module\n"
+"# \"easyos-kernel\" and written to the disk by the installer's 'install' command.\n"
+"# Put your own limine.conf in the project folder to override this file.\n"
+"\n"
+"# Boot the only entry automatically after 0 seconds.\n"
+"timeout: 0\n"
+"\n"
+"# Menu entry title (must start with '/').\n"
+"/EasyOs installer\n"
+"    # Use the Limine boot protocol.\n"
+"    protocol: limine\n"
+"\n"
+"    # boot():/ is the volume containing this configuration file.\n"
+"    path: boot():/boot/installer.elf\n"
+"\n"
+"    # Passed to the installer via LIMINE_EXECUTABLE_CMDLINE_REQUEST_ID if requested.\n"
+"    cmdline: console=framebuffer\n"
+"\n"
+"    # Preferred framebuffer mode; Limine falls back to a supported mode if\n"
+"    # this exact resolution is unavailable. The console adapts automatically.\n"
+"    resolution: 1280x800x32\n"
+"\n"
+"    # Boot files passed to easyos_install() as Limine modules. The string\n"
+"    # after module_string tags the preceding module_path, so the installer\n"
+"    # finds every file by tag even if it was booted from a CD-ROM or an\n"
+"    # installed disk. The kernel ELF below is what 'install' writes to the\n"
+"    # disk as /boot/easyos.elf.\n"
 "    module_path: boot():/boot/easyos.elf\n"
 "    module_string: easyos-kernel\n"
 "    module_path: boot():/boot/limine/limine.conf\n"
@@ -310,6 +563,16 @@ static unsigned long long file_size(const char *path) {
 static const char *file_name_of(const char *path) {
     const char *slash = strrchr(path, '\\');
     return (slash != NULL) ? slash + 1 : path;
+}
+
+/* Heap copy of a string (NULL on allocation failure). */
+static char *dup_string(const char *text) {
+    size_t len = strlen(text) + 1;
+    char *copy = (char *)malloc(len);
+    if (copy != NULL) {
+        memcpy(copy, text, len);
+    }
+    return copy;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -699,17 +962,38 @@ static int cmd_init(int argc, char **argv) {
         return 1;
     }
 
-    char main_c[PATH_BUF];
-    join_path(main_c, sizeof(main_c), dir, "main.c");
-    if (file_exists(main_c)) {
-        fprintf(stderr, "[ERROR] main.c already exists in '%s'.\n", dir);
-        fprintf(stderr, "        'easyos init' refuses to overwrite an existing kernel;\n");
+    /* The two code folders: kernel\ (the OS) and installer\ (format + install). */
+    char kernel_dir[PATH_BUF];
+    char installer_dir[PATH_BUF];
+    join_path(kernel_dir, sizeof(kernel_dir), dir, "kernel");
+    join_path(installer_dir, sizeof(installer_dir), dir, "installer");
+    if (!ensure_dir(kernel_dir)) {
+        fprintf(stderr, "[ERROR] Could not create %s\n", kernel_dir);
+        return 1;
+    }
+    if (!ensure_dir(installer_dir)) {
+        fprintf(stderr, "[ERROR] Could not create %s\n", installer_dir);
+        return 1;
+    }
+
+    char kernel_main[PATH_BUF];
+    char installer_main[PATH_BUF];
+    join_path(kernel_main, sizeof(kernel_main), kernel_dir, "main.c");
+    join_path(installer_main, sizeof(installer_main), installer_dir, "main.c");
+    if (file_exists(kernel_main) || file_exists(installer_main)) {
+        fprintf(stderr, "[ERROR] kernel\\main.c or installer\\main.c already exists\n");
+        fprintf(stderr, "        in '%s'.\n", dir);
+        fprintf(stderr, "        'easyos init' refuses to overwrite existing code;\n");
         fprintf(stderr, "        choose an empty folder instead.\n");
         return 1;
     }
 
-    if (!write_text_file(main_c, TEMPLATE_MAIN_C)) {
-        fprintf(stderr, "[ERROR] Could not write %s\n", main_c);
+    if (!write_text_file(kernel_main, TEMPLATE_KERNEL_MAIN_C)) {
+        fprintf(stderr, "[ERROR] Could not write %s\n", kernel_main);
+        return 1;
+    }
+    if (!write_text_file(installer_main, TEMPLATE_INSTALLER_MAIN_C)) {
+        fprintf(stderr, "[ERROR] Could not write %s\n", installer_main);
         return 1;
     }
 
@@ -733,8 +1017,17 @@ static int cmd_init(int argc, char **argv) {
         wrote_tasks = write_text_file(tasks, TEMPLATE_VSCODE_TASKS);
     }
 
+    /* Old-layout hint: a root main.c would be ignored by the split build. */
+    char root_main[PATH_BUF];
+    join_path(root_main, sizeof(root_main), dir, "main.c");
+    if (file_exists(root_main)) {
+        printf("[WARN] main.c exists in the project root (old layout); the new\n");
+        printf("       'easyos build' uses kernel\\ + installer\\ and ignores it.\n");
+    }
+
     printf("[OK] Project created in %s\n", dir);
-    printf("  main.c                the kernel source (edit it, then 'easyos build')\n");
+    printf("  kernel\\main.c          the kernel source (examples/minimal style)\n");
+    printf("  installer\\main.c       the installer: 'format' + 'install' commands\n");
     if (wrote_settings) {
         printf("  .vscode\\settings.json  editor settings (EasyOs include path)\n");
     } else {
@@ -747,8 +1040,10 @@ static int cmd_init(int argc, char **argv) {
     }
     printf("\nNext steps:\n");
     printf("  cd %s        (or open the folder in VS Code)\n", dir);
-    printf("  easyos build         compile main.c into build\\easyos.iso\n");
-    printf("  easyos run           build and start QEMU\n");
+    printf("  easyos build            compile kernel\\ + installer\\ -> build\\easyos.iso\n");
+    printf("  easyos run disk         boot the ISO with a disk image (disk.img) attached,\n");
+    printf("                          then type 'format' and 'install' in the installer\n");
+    printf("  easyos run bootdisk     boot the installed disk (no ISO)\n");
     return 0;
 }
 
@@ -868,9 +1163,180 @@ static bool make_limine_bios_blob(const char *limine_exe, const char *temp_image
     return true;
 }
 
-/* Port of build.bat's :make_iso: hybrid BIOS + UEFI ISO with Limine. */
-static bool make_iso(const char *kernel_elf, const char *output_iso,
-                     const char *limine_exe) {
+/* -------------------------------------------------------------------------- */
+/* Multi-file compilation for the split kernel\ + installer\ project           */
+/* -------------------------------------------------------------------------- */
+
+/* "src\foo.c" -> "obj\foo.obj"; false when the result does not fit. */
+static bool obj_path_from_c(const char *source, char *out, size_t cap) {
+    size_t len = strlen(source);
+    if (len + 5 > cap) {
+        return false;
+    }
+    memcpy(out, source, len + 1);
+    if (len >= 2 && out[len - 2] == '.' && out[len - 1] == 'c') {
+        out[len - 1] = 'o';          /* ".co" + "bj" + NUL */
+        memcpy(out + len, "bj", 3);
+    } else {
+        memcpy(out + len, ".obj", 5);
+    }
+    return true;
+}
+
+static bool compile_c_file(const char *source, const char *object) {
+    char cmd[CMD_BUF];
+    snprintf(cmd, sizeof(cmd),
+             "\"%s\" -target x86_64-unknown-none-elf -std=c11 -O2 -g "
+             "-ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie "
+             "-fno-common -fno-asynchronous-unwind-tables -fno-unwind-tables -m64 "
+             "-march=x86-64 -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone "
+             "-mcmodel=kernel -ffunction-sections -fdata-sections -Wall -Wextra "
+             "-Werror -I\"%s\" -I\"%s\" -c \"%s\" -o \"%s\"",
+             g_tools.clang, g_include, g_limine_dir, source, object);
+    return run_process(cmd, false, NULL, 0, false);
+}
+
+static void free_string_list(char **list, int count) {
+    if (list == NULL) {
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        free(list[i]);
+    }
+    free(list);
+}
+
+/*
+ * Compile every *.c file directly inside src_dir (top level only) into
+ * obj_dir\<name>.obj and collect the object paths. On success *out_objects
+ * receives a heap array of *out_count paths (free them with
+ * free_string_list); false when a source fails or no sources were found.
+ */
+static bool compile_folder(const char *src_dir, const char *obj_dir,
+                           char ***out_objects, int *out_count) {
+    *out_objects = NULL;
+    *out_count = 0;
+
+    if (!ensure_dir(obj_dir)) {
+        fprintf(stderr, "[ERROR] Could not create %s\n", obj_dir);
+        return false;
+    }
+
+    char pattern[PATH_BUF];
+    join_path(pattern, sizeof(pattern), src_dir, "*.c");
+    WIN32_FIND_DATAA fd;
+    HANDLE handle = FindFirstFileA(pattern, &fd);
+    if (handle == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "[ERROR] No .c files found in %s\n", src_dir);
+        return false;
+    }
+
+    char **objects = NULL;
+    int count = 0;
+    bool ok = true;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            continue;
+        }
+        char source[PATH_BUF];
+        join_path(source, sizeof(source), src_dir, fd.cFileName);
+
+        char object[PATH_BUF];
+        if (!obj_path_from_c(source, object, sizeof(object))) {
+            fprintf(stderr, "[ERROR] Path too long: %s\n", source);
+            ok = false;
+            break;
+        }
+        if (!compile_c_file(source, object)) {
+            fprintf(stderr, "[ERROR] Compilation failed: %s\n", source);
+            ok = false;
+            break;
+        }
+
+        char **grown = (char **)realloc(objects, (size_t)(count + 1) * sizeof(char *));
+        if (grown == NULL) {
+            fprintf(stderr, "[ERROR] Out of memory.\n");
+            ok = false;
+            break;
+        }
+        objects = grown;
+        objects[count] = dup_string(object);
+        if (objects[count] == NULL) {
+            fprintf(stderr, "[ERROR] Out of memory.\n");
+            ok = false;
+            break;
+        }
+        count++;
+    } while (FindNextFileA(handle, &fd));
+
+    if (GetLastError() != ERROR_NO_MORE_FILES) {
+        ok = false;
+    }
+    FindClose(handle);
+
+    if (!ok || count == 0) {
+        free_string_list(objects, count);
+        return false;
+    }
+    *out_objects = objects;
+    *out_count = count;
+    return true;
+}
+
+/* Link the given objects plus the EasyOs library into one kernel ELF. */
+static bool link_elf(char **objects, int object_count, const char *out_elf) {
+    size_t total = 1024;
+    for (int i = 0; i < object_count; i++) {
+        total += strlen(objects[i]) + 8;
+    }
+    char *cmd = (char *)malloc(total);
+    if (cmd == NULL) {
+        fprintf(stderr, "[ERROR] Out of memory.\n");
+        return false;
+    }
+
+    int written = snprintf(cmd, total,
+                           "\"%s\" -m elf_x86_64 -nostdlib -static "
+                           "-z max-page-size=0x1000 -z noexecstack --gc-sections "
+                           "-T \"%s\" -o \"%s\"",
+                           g_tools.lld, g_linker, out_elf);
+    if (written < 0 || (size_t)written >= total) {
+        free(cmd);
+        return false;
+    }
+    size_t pos = (size_t)written;
+    for (int i = 0; i < object_count; i++) {
+        pos += (size_t)snprintf(cmd + pos, total - pos, " \"%s\"", objects[i]);
+    }
+    snprintf(cmd + pos, total - pos, " \"%s\"", g_lib_a);
+
+    bool ok = run_process(cmd, false, NULL, 0, false);
+    free(cmd);
+    return ok;
+}
+
+static bool dir_exists(const char *path) {
+    DWORD attrs = file_attrs(path);
+    return attrs != INVALID_FILE_ATTRIBUTES &&
+           (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+/* True when the project uses the split kernel\ + installer\ layout. */
+static bool project_has_split_layout(void) {
+    return dir_exists("kernel") || dir_exists("installer");
+}
+
+/* Port of build.bat's :make_iso: hybrid BIOS + UEFI ISO with Limine.
+ *
+ * boot_elf is the ELF Limine boots; it is copied to boot\<boot_name> on the
+ * ISO. When kernel_elf differs from boot_elf it is also copied to
+ * boot\easyos.elf, so the limine.conf module lines can hand it to the
+ * booted program as the "easyos-kernel" module (the split layout boots the
+ * installer and passes it the kernel). conf_default is written when the
+ * project has no limine.conf of its own. */
+static bool make_iso(const char *boot_elf, const char *boot_name,
+                     const char *kernel_elf, const char *conf_default,
+                     const char *output_iso, const char *limine_exe) {
     const char *stage = "build\\iso_easyos";
     if (!remove_tree(stage)) {
         fprintf(stderr, "[ERROR] Could not clean %s\n", stage);
@@ -897,7 +1363,7 @@ static bool make_iso(const char *kernel_elf, const char *output_iso,
             fprintf(stderr, "[ERROR] Could not copy limine.conf into the ISO.\n");
             return false;
         }
-    } else if (!write_text_file(conf_dst, TEMPLATE_LIMINE_CONF)) {
+    } else if (!write_text_file(conf_dst, conf_default)) {
         fprintf(stderr, "[ERROR] Could not write the default limine.conf.\n");
         return false;
     }
@@ -931,10 +1397,23 @@ static bool make_iso(const char *kernel_elf, const char *output_iso,
         return false;
     }
 
-    join_path(dst, sizeof(dst), stage, "boot\\easyos.elf");
-    if (!copy_file(kernel_elf, dst)) {
-        fprintf(stderr, "[ERROR] Could not copy the kernel into the ISO.\n");
+    /* The ELF Limine boots (the installer in the split layout). */
+    char boot_dst[PATH_BUF];
+    snprintf(boot_dst, sizeof(boot_dst), "boot\\%s", boot_name);
+    join_path(dst, sizeof(dst), stage, boot_dst);
+    if (!copy_file(boot_elf, dst)) {
+        fprintf(stderr, "[ERROR] Could not copy %s into the ISO.\n", boot_elf);
         return false;
+    }
+
+    /* The split layout also carries the kernel as the "easyos-kernel"
+     * module; the single-kernel layout boots and installs the same ELF. */
+    if (kernel_elf != NULL && strcmp(kernel_elf, boot_elf) != 0) {
+        join_path(dst, sizeof(dst), stage, "boot\\easyos.elf");
+        if (!copy_file(kernel_elf, dst)) {
+            fprintf(stderr, "[ERROR] Could not copy the kernel into the ISO.\n");
+            return false;
+        }
     }
 
     char cmd[CMD_BUF];
@@ -968,13 +1447,6 @@ static void print_output(const char *path) {
 }
 
 static bool check_build_inputs(void) {
-    if (!file_exists("main.c")) {
-        fprintf(stderr, "[ERROR] main.c was not found in the current directory.\n");
-        fprintf(stderr, "        'easyos build' works inside an EasyOs project folder\n");
-        fprintf(stderr, "        (create one with 'easyos init <folder>').\n");
-        return false;
-    }
-
     locate_tools(NULL, 0);
     if (g_tools.clang[0] == '\0' || g_tools.lld[0] == '\0' ||
         g_tools.ar[0] == '\0' || g_tools.xorriso[0] == '\0') {
@@ -990,13 +1462,132 @@ static bool check_build_inputs(void) {
     return true;
 }
 
+/* Old single-file layout: main.c in the project root installs itself. */
+static int build_single_project(void) {
+    char limine_exe[PATH_BUF];
+    join_path(limine_exe, sizeof(limine_exe), g_limine_dir, "limine.exe");
+
+    printf("[1/4] Compiling main.c...\n");
+    if (!compile_c_file("main.c", "build\\main.obj")) {
+        fprintf(stderr, "[ERROR] C compilation failed.\n");
+        return 1;
+    }
+
+    printf("[2/4] Linking build\\easyos.elf...\n");
+    char *objects[] = { "build\\main.obj" };
+    if (!link_elf(objects, 1, "build\\easyos.elf") ||
+        !file_exists("build\\easyos.elf")) {
+        fprintf(stderr, "[ERROR] Linking failed.\n");
+        return 1;
+    }
+
+    printf("[3/4] Generating build\\limine-bios.bin...\n");
+    if (!make_limine_bios_blob(limine_exe, "build\\limine-temp.img",
+                               "build\\limine-bios.bin")) {
+        return 1;
+    }
+
+    printf("[4/4] Creating build\\easyos.iso with Limine (BIOS + UEFI)...\n");
+    if (!make_iso("build\\easyos.elf", "easyos.elf", NULL, TEMPLATE_LIMINE_CONF,
+                  "build\\easyos.iso", limine_exe)) {
+        return 1;
+    }
+
+    printf("\n============================================================\n");
+    printf(" [OK] Build finished successfully.\n");
+    print_output("build\\easyos.elf");
+    print_output("build\\easyos.iso");
+    printf("============================================================\n");
+    printf(" Run it:  easyos run\n");
+    return 0;
+}
+
+/*
+ * Split layout: the ISO boots the installer (build\installer.elf) and
+ * carries the kernel compiled from kernel\ (build\easyos.elf) as the Limine
+ * module "easyos-kernel"; the installer's 'install' command writes that
+ * kernel to the disk.
+ */
+static int build_split_project(void) {
+    char limine_exe[PATH_BUF];
+    join_path(limine_exe, sizeof(limine_exe), g_limine_dir, "limine.exe");
+
+    char **kernel_objects = NULL;
+    int kernel_count = 0;
+    char **installer_objects = NULL;
+    int installer_count = 0;
+    int result = 1;
+
+    printf("[1/6] Compiling kernel\\*.c...\n");
+    if (!compile_folder("kernel", "build\\kernel", &kernel_objects,
+                        &kernel_count)) {
+        goto done;
+    }
+
+    printf("[2/6] Linking build\\easyos.elf (the kernel)...\n");
+    if (!link_elf(kernel_objects, kernel_count, "build\\easyos.elf") ||
+        !file_exists("build\\easyos.elf")) {
+        fprintf(stderr, "[ERROR] Linking the kernel failed.\n");
+        goto done;
+    }
+
+    printf("[3/6] Compiling installer\\*.c...\n");
+    if (!compile_folder("installer", "build\\installer", &installer_objects,
+                        &installer_count)) {
+        goto done;
+    }
+
+    printf("[4/6] Linking build\\installer.elf (the installer)...\n");
+    if (!link_elf(installer_objects, installer_count, "build\\installer.elf") ||
+        !file_exists("build\\installer.elf")) {
+        fprintf(stderr, "[ERROR] Linking the installer failed.\n");
+        goto done;
+    }
+
+    printf("[5/6] Generating build\\limine-bios.bin...\n");
+    if (!make_limine_bios_blob(limine_exe, "build\\limine-temp.img",
+                               "build\\limine-bios.bin")) {
+        goto done;
+    }
+
+    printf("[6/6] Creating build\\easyos.iso (boots the installer)...\n");
+    if (!make_iso("build\\installer.elf", "installer.elf", "build\\easyos.elf",
+                  TEMPLATE_LIMINE_CONF_SPLIT, "build\\easyos.iso", limine_exe)) {
+        goto done;
+    }
+
+    printf("\n============================================================\n");
+    printf(" [OK] Build finished successfully.\n");
+    print_output("build\\easyos.elf");
+    print_output("build\\installer.elf");
+    print_output("build\\easyos.iso");
+    printf("============================================================\n");
+    printf(" Run it:  easyos run disk   (boot the installer; format + install)\n");
+    printf(" Afterwards:  easyos run bootdisk   (boot the installed disk)\n");
+    result = 0;
+
+done:
+    free_string_list(kernel_objects, kernel_count);
+    free_string_list(installer_objects, installer_count);
+    return result;
+}
+
 static int do_build(void) {
     if (!check_build_inputs()) {
         return 1;
     }
 
-    char limine_exe[PATH_BUF];
-    join_path(limine_exe, sizeof(limine_exe), g_limine_dir, "limine.exe");
+    bool split = project_has_split_layout();
+    if (!split && !file_exists("main.c")) {
+        fprintf(stderr, "[ERROR] No sources to build: expected a kernel\\ + installer\\\n");
+        fprintf(stderr, "        project (create one with 'easyos init <folder>') or a\n");
+        fprintf(stderr, "        main.c in the current directory.\n");
+        return 1;
+    }
+    if (!split) {
+        printf("[note] Building the old single-file layout (main.c); 'easyos init'\n");
+        printf("       now creates kernel\\ + installer\\ projects.\n");
+    }
 
     if (!remove_tree("build")) {
         fprintf(stderr, "[ERROR] Could not remove the old build\\ directory.\n");
@@ -1008,54 +1599,7 @@ static int do_build(void) {
         return 1;
     }
 
-    printf("[1/4] Compiling main.c...\n");
-    char cmd[CMD_BUF];
-    snprintf(cmd, sizeof(cmd),
-             "\"%s\" -target x86_64-unknown-none-elf -std=c11 -O2 -g "
-             "-ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie "
-             "-fno-common -fno-asynchronous-unwind-tables -fno-unwind-tables -m64 "
-             "-march=x86-64 -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone "
-             "-mcmodel=kernel -ffunction-sections -fdata-sections -Wall -Wextra "
-             "-Werror -I\"%s\" -I\"%s\" -c \"main.c\" -o \"build\\main.obj\"",
-             g_tools.clang, g_include, g_limine_dir);
-    if (!run_process(cmd, false, NULL, 0, false)) {
-        fprintf(stderr, "[ERROR] C compilation failed.\n");
-        return 1;
-    }
-
-    printf("[2/4] Linking build\\easyos.elf...\n");
-    snprintf(cmd, sizeof(cmd),
-             "\"%s\" -m elf_x86_64 -nostdlib -static -z max-page-size=0x1000 "
-             "-z noexecstack --gc-sections -T \"%s\" -o \"build\\easyos.elf\" "
-             "\"build\\main.obj\" \"%s\"",
-             g_tools.lld, g_linker, g_lib_a);
-    if (!run_process(cmd, false, NULL, 0, false)) {
-        fprintf(stderr, "[ERROR] Linking failed.\n");
-        return 1;
-    }
-    if (!file_exists("build\\easyos.elf")) {
-        fprintf(stderr, "[ERROR] build\\easyos.elf was not created.\n");
-        return 1;
-    }
-
-    printf("[3/4] Generating build\\limine-bios.bin...\n");
-    if (!make_limine_bios_blob(limine_exe, "build\\limine-temp.img",
-                               "build\\limine-bios.bin")) {
-        return 1;
-    }
-
-    printf("[4/4] Creating build\\easyos.iso with Limine (BIOS + UEFI)...\n");
-    if (!make_iso("build\\easyos.elf", "build\\easyos.iso", limine_exe)) {
-        return 1;
-    }
-
-    printf("\n============================================================\n");
-    printf(" [OK] Build finished successfully.\n");
-    print_output("build\\easyos.elf");
-    print_output("build\\easyos.iso");
-    printf("============================================================\n");
-    printf(" Run it:  easyos run\n");
-    return 0;
+    return split ? build_split_project() : build_single_project();
 }
 
 static int cmd_build(int argc, char **argv) {
@@ -1119,8 +1663,8 @@ static int cmd_run(int argc, char **argv) {
         if (!find_disk_image(disk, sizeof(disk))) {
             fprintf(stderr, "[ERROR] No disk image found.\n");
             fprintf(stderr, "        'easyos run bootdisk' boots the project disk image directly\n");
-            fprintf(stderr, "        (no ISO). Put one at disk.img in the project folder or at\n");
-            fprintf(stderr, "        build\\disk.img, then try again.\n");
+            fprintf(stderr, "        (no ISO). Install EasyOs onto disk.img first ('easyos run disk',\n");
+            fprintf(stderr, "        then 'format' + 'install' in the installer), then try again.\n");
             return 1;
         }
         printf("Starting QEMU from %s only, no ISO (close the window to exit)...\n",
@@ -1142,8 +1686,11 @@ static int cmd_run(int argc, char **argv) {
     if (with_disk) {
         if (!find_disk_image(disk, sizeof(disk))) {
             fprintf(stderr, "[ERROR] No disk image found for 'easyos run disk'.\n");
-            fprintf(stderr, "        Put one at disk.img in the project folder or at\n");
-            fprintf(stderr, "        build\\disk.img (a FAT16 image works), then try again.\n");
+            fprintf(stderr, "        Create a blank one of at least 4 MiB at disk.img in\n");
+            fprintf(stderr, "        the project folder, e.g.:\n");
+            fprintf(stderr, "          fsutil file createnew disk.img 67108864\n");
+            fprintf(stderr, "        The installer's 'format' + 'install' commands then\n");
+            fprintf(stderr, "        write EasyOs onto it.\n");
             return 1;
         }
         have_disk = true;
@@ -1175,13 +1722,17 @@ static void usage(void) {
     printf("Usage: easyos <command> [arguments]\n\n");
     printf("Commands:\n");
     printf("  doctor             check that all required tools and the SDK are installed\n");
-    printf("  init [folder]      create a project folder (.vscode settings + main.c)\n");
-    printf("  build [clean]      build the project main.c (like build.bat, project kernel)\n");
-    printf("                     outputs: build\\easyos.elf, build\\easyos.iso\n");
+    printf("  init [folder]      create a project folder (kernel\\ + installer\\ + .vscode)\n");
+    printf("  build [clean]      compile kernel\\ + installer\\ (like build.bat)\n");
+    printf("                     outputs: build\\easyos.elf, build\\installer.elf,\n");
+    printf("                     build\\easyos.iso (boots the installer)\n");
     printf("  run [disk]         build and start QEMU with build\\easyos.iso (like run.bat)\n");
     printf("  run bootdisk       boot the project disk image directly (no ISO, no build)\n");
     printf("  help               show this help\n");
     printf("  version            print the version\n\n");
+    printf("The build ISO boots the installer ('format' + 'install' commands);\n");
+    printf("'install' writes the kernel compiled from kernel\\ onto the disk, so\n");
+    printf("the installed disk boots the kernel, never the installer.\n");
     printf("The SDK (library, headers, Limine) lives in %%LOCALAPPDATA%%\\EasyOs\n");
     printf("and is installed by install.bat from the EasyOs repository.\n");
 }

@@ -143,22 +143,43 @@ Afterwards, in any folder:
 
 ```
 easyos doctor            check that every required tool is installed
-easyos init mykernel     create a project folder (.vscode settings + main.c)
-easyos build             build the project's main.c (like build.bat)
+easyos init mykernel     create a project folder (kernel\ + installer\ + .vscode)
+easyos build             compile kernel\ + installer\ (like build.bat)
 easyos run [disk]        build and start QEMU (like run.bat)
 easyos run bootdisk      boot the project disk image directly (no ISO)
 ```
 
-`easyos build` uses the same compiler, linker and xorriso options as
-`build.bat`, but builds the project's `main.c` (in the current folder)
-instead of the examples, and writes `build\easyos.elf` + `build\easyos.iso`.
-It also generates `build\limine-bios.bin` (like `build.bat` does) and accepts
-`easyos build clean` to remove the `build\` folder.
+`easyos init mykernel` creates a two-folder project:
+
+```
+mykernel/
+├─ kernel/        the operating system kernel (examples/minimal style)
+│  └─ main.c
+├─ installer/     the installer booted from the ISO, with two commands
+│  └─ main.c        format [label] and install
+└─ .vscode/       editor settings and build/run tasks
+```
+
+`easyos build` compiles both folders with the same compiler, linker and
+xorriso options as `build.bat`: every `kernel\*.c` becomes `build\easyos.elf`
+and every `installer\*.c` becomes `build\installer.elf`. The resulting
+`build\easyos.iso` boots the **installer** and carries the kernel as the
+Limine module `easyos-kernel`. Inside the installer, `format` writes an MBR +
+FAT16 partition and `install` writes the kernel compiled from `kernel\`, the
+Limine files and the BIOS boot code to the disk - so the installed disk boots
+the kernel, never the installer (the installer also rewrites
+`/boot/limine/limine.conf` on the disk so it boots the kernel). It also
+generates `build\limine-bios.bin` (like `build.bat` does) and accepts
+`easyos build clean` to remove the `build\` folder. Projects that still have
+a single `main.c` in the project root keep building the old way: that kernel
+installs itself.
 
 `easyos run` accepts the `disk` and `bootdisk` flags like `run.bat`: `disk`
 attaches `disk.img` (or `build\disk.img`) from the project folder as a raw IDE
-disk, `bootdisk` boots that image directly without an ISO and without
-rebuilding.
+disk - create a blank one of at least 4 MiB first (e.g.
+`fsutil file createnew disk.img 67108864`), then run `format` + `install` in
+the installer - and `bootdisk` boots that image directly without an ISO and
+without rebuilding.
 
 The prebuilt artifacts in `dist\` are rebuilt from the sources with
 `dist.bat` (needs clang + llvm-ar + `third_party\limine\limine.h`); run

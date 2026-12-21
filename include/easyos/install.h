@@ -34,6 +34,26 @@ bool easyos_install(struct block_device *device);
 /* Human-readable reason for the last easyos_install() failure (never NULL). */
 const char *easyos_install_error(void);
 
+/*
+ * Install the extra data files carried as the Limine module "easyos-files"
+ * (packed from the project's files\ folder by 'easyos build') onto the
+ * mounted FAT volume, recreating the folder structure at the volume root
+ * (files\docs\a.txt becomes /docs/a.txt). Call this after easyos_install()
+ * (or after fs_format()/fs_mount()) when the disk should also receive the
+ * project's data files.
+ *
+ * When the boot media carries no such module - a project without a files\
+ * folder, or a refresh install from a disk that stores none - nothing is
+ * written and 0 is returned; that is not an error.
+ * Returns the number of files written, or -1 on failure; see
+ * easyos_install_files_error() for the reason.
+ */
+int easyos_install_files(void);
+
+/* Human-readable reason for the last easyos_install_files() failure
+ * (never NULL). */
+const char *easyos_install_files_error(void);
+
 #ifdef __cplusplus
 }
 #endif

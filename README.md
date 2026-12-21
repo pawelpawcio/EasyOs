@@ -97,7 +97,7 @@ setup is needed for it to work.
 │  ├─ string/string.c       memset, memcpy, strlen, ...
 │  ├─ easyos/easyos.c       easyos_init()
 │  ├─ easyos/limine.c       Limine requests, markers and the C _start entry point
-│  ├─ easyos/install.c      easyos_install(): boot files + Limine BIOS boot code
+│  ├─ easyos/install.c      easyos_install(): boot files + BIOS boot code; easyos_install_files(): data files
 │  └─ easyos/linker.ld      Shared Limine ELF linker script (VMA 0xffffffff80000000)
 ├─ examples/
 │  ├─ README.md             Notes about the examples
@@ -143,13 +143,13 @@ Afterwards, in any folder:
 
 ```
 easyos doctor            check that every required tool is installed
-easyos init mykernel     create a project folder (kernel\ + installer\ + .vscode)
+easyos init mykernel     create a project folder (kernel\ + installer\ + files\ + .vscode)
 easyos build             compile kernel\ + installer\ (like build.bat)
 easyos run [disk]        build and start QEMU (like run.bat)
 easyos run bootdisk      boot the project disk image directly (no ISO)
 ```
 
-`easyos init mykernel` creates a two-folder project:
+`easyos init mykernel` creates the project:
 
 ```
 mykernel/
@@ -157,18 +157,25 @@ mykernel/
 │  └─ main.c
 ├─ installer/     the installer booted from the ISO, with two commands
 │  └─ main.c        format [label] and install
+├─ files/         arbitrary data files, installed onto the disk by 'install'
+│  └─ welcome.txt   (sample - add your own files and folders here)
 └─ .vscode/       editor settings and build/run tasks
 ```
 
 `easyos build` compiles both folders with the same compiler, linker and
 xorriso options as `build.bat`: every `kernel\*.c` becomes `build\easyos.elf`
-and every `installer\*.c` becomes `build\installer.elf`. The resulting
-`build\easyos.iso` boots the **installer** and carries the kernel as the
-Limine module `easyos-kernel`. Inside the installer, `format` writes an MBR +
-FAT16 partition and `install` writes the kernel compiled from `kernel\`, the
-Limine files and the BIOS boot code to the disk - so the installed disk boots
-the kernel, never the installer (the installer also rewrites
-`/boot/limine/limine.conf` on the disk so it boots the kernel). It also
+and every `installer\*.c` becomes `build\installer.elf`. It also packs
+everything under `files\` into `build\files.bin` and carries it on the ISO as
+the Limine module `easyos-files`. The resulting `build\easyos.iso` boots the
+**installer** and carries the kernel as the Limine module `easyos-kernel`.
+Inside the installer, `format` writes an MBR + FAT16 partition and `install`
+writes the kernel compiled from `kernel\`, the Limine files and the BIOS boot
+code to the disk, plus the data files from `files\` at the volume root (their
+folder structure is recreated: `files\docs\a.txt` becomes `/docs/a.txt`) - so
+the installed disk boots the kernel and carries your files, never the
+installer (the installer also rewrites `/boot/limine/limine.conf` on the disk
+so it boots the kernel). Kernels that call `easyos_install()` themselves can
+copy the data files with `easyos_install_files()`. `easyos build` also
 generates `build\limine-bios.bin` (like `build.bat` does) and accepts
 `easyos build clean` to remove the `build\` folder. Projects that still have
 a single `main.c` in the project root keep building the old way: that kernel
@@ -916,6 +923,19 @@ disk formatted by `fs_format()`:
 Because the same files are listed as Limine modules, `install` also works
 from an already installed disk to refresh the boot files. The resulting disk
 boots in BIOS and UEFI QEMU without an ISO (`run.bat bootdisk`).
+
+`easyos_install_files()` installs the project's extra data files: the
+`easyos` tool packs everything under the project's `files\` folder into
+`build\files.bin` and the ISO carries it as the Limine module `easyos-files`
+(a small manifest of `<size>\n<path>\n<bytes>` records). The function finds
+that module, recreates the folder structure at the FAT volume root
+(`files\docs\a.txt` becomes `/docs/a.txt`) and writes each file. It returns
+the number of files written; when the boot media carries no such module (a
+project without a `files\` folder, or a refresh install) it writes nothing
+and returns `0`, which is not an error. `easyos_install_files_error()`
+returns a human-readable reason for the last failure (never `NULL`). The
+installer template created by `easyos init` calls it right after
+`easyos_install()`.
 
 ## Using EasyOs in your own kernel
 

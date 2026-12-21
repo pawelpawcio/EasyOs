@@ -247,3 +247,210 @@ bool easyos_install(struct block_device *device) {
     set_error("");
     return true;
 }
+
+/* ------------------------------------------------------------------------ */
+/* Extra data files: everything the project keeps in its files\ folder        */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * 'easyos build' packs every file under the project's files\ folder into
+ * build\files.bin and carries it on the ISO as the Limine module
+ * "easyos-files" (see the module_path lines of the default limine.conf).
+ * The manifest layout is:
+ *
+ *   EASYOS-FILES 1\n
+ *   <file count>\n
+ *   then, per file:  <byte size>\n<relative path>\n<raw bytes>
+ *
+ * easyos_install_files() writes those files onto the mounted FAT volume,
+ * recreating the folder structure at the volume root (files\docs\a.txt
+ * becomes /docs/a.txt). The installer template calls it right after
+ * easyos_install(); it also works after fs_format() or fs_mount().
+ */
+
+#define EXTRA_FILES_TAG    "easyos-files"
+#define EXTRA_FILES_SUFFIX "/files.bin"
+#define EXTRA_FILES_MAGIC  "EASYOS-FILES 1"
+
+static char g_install_files_error_buffer[FS_MAX_PATH + 64];
+static const char *g_install_files_error = "";
+
+const char *easyos_install_files_error(void) {
+    return g_install_files_error != NULL ? g_install_files_error : "";
+}
+
+static void set_files_error(const char *message) {
+    g_install_files_error = message;
+}
+
+/* Append text to the error buffer, truncating when it is full. */
+static void append_files_error(char *buffer, size_t *position, size_t capacity,
+                               const char *text) {
+    size_t length = strlen(text);
+    if (*position + length >= capacity) {
+        length = (capacity > *position + 1) ? capacity - *position - 1 : 0;
+    }
+    memcpy(buffer + *position, text, length);
+    *position += length;
+    buffer[*position] = '\0';
+}
+
+static const char *files_write_error(const char *path) {
+    char *buffer = g_install_files_error_buffer;
+    size_t position = 0;
+    append_files_error(buffer, &position, sizeof(buffer), "could not write ");
+    append_files_error(buffer, &position, sizeof(buffer), path);
+    append_files_error(buffer, &position, sizeof(buffer), " to the disk");
+    return buffer;
+}
+
+/* Read one '\n'-terminated manifest line into buffer (NUL-terminated) and
+ * advance *cursor past the newline. Returns false when the line does not
+ * fit into buffer; callers reject empty/malformed lines themselves. */
+static bool read_manifest_line(const char **cursor, const char *end,
+                               char *buffer, size_t capacity) {
+    const char *p = *cursor;
+    size_t length = 0;
+    bool fits = true;
+    while (p < end && *p != '\n') {
+        char character = *p++;
+        if (length + 1 < capacity) {
+            buffer[length++] = character;
+        } else {
+            fits = false;
+        }
+    }
+    buffer[length] = '\0';
+    if (p < end) {
+        p++; /* skip the '\n' terminator */
+    }
+    *cursor = p;
+    return fits;
+}
+
+/* Parse a decimal number; rejects signs, spaces and overflow. */
+static bool parse_manifest_number(const char *text, uint64_t *out) {
+    if (*text == '\0') {
+        return false;
+    }
+    uint64_t value = 0;
+    for (const char *p = text; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') {
+            return false;
+        }
+        uint64_t digit = (uint64_t)(*p - '0');
+        if (value > (UINT64_MAX - digit) / 10u) {
+            return false;
+        }
+        value = value * 10u + digit;
+    }
+    *out = value;
+    return true;
+}
+
+/* A manifest path must be relative, fit the guest target buffer and carry
+ * no ".." segments. */
+static bool manifest_path_ok(const char *path) {
+    if (path[0] == '\0' || path[0] == '/' ||
+        strlen(path) > FS_MAX_PATH - 2u) {
+        return false;
+    }
+    for (const char *p = path; *p != '\0'; p++) {
+        if (p[0] == '.' && p[1] == '.' &&
+            (p == path || p[-1] == '/') &&
+            (p[2] == '\0' || p[2] == '/')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Create every directory leading up to the file name in path
+ * ("/dir/sub/file.txt" ensures "/dir" and "/dir/sub" exist). */
+static bool ensure_directory_chain(char *path) {
+    for (char *p = path; *p != '\0'; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (path[0] != '\0' && !ensure_directory(path)) {
+                return false;
+            }
+            *p = '/';
+        }
+    }
+    return true;
+}
+
+int easyos_install_files(void) {
+    set_files_error("");
+
+    const struct limine_module_response *response = module_request.response;
+    const struct limine_file *file =
+        pick_module(response, EXTRA_FILES_TAG, EXTRA_FILES_SUFFIX);
+    if (file == NULL) {
+        /* No extra-files module: a project without a files\ folder, or a
+         * refresh install from a disk that carries none. Not an error. */
+        return 0;
+    }
+
+    if (!fs_is_mounted()) {
+        set_files_error("the filesystem is not mounted");
+        return -1;
+    }
+
+    const char *cursor = (const char *)file->address;
+    const char *end = cursor + file->size;
+
+    char line[FS_MAX_PATH];
+    if (!read_manifest_line(&cursor, end, line, sizeof(line)) ||
+        strcmp(line, EXTRA_FILES_MAGIC) != 0) {
+        set_files_error("the easyos-files module is malformed");
+        return -1;
+    }
+
+    uint64_t count = 0;
+    if (!read_manifest_line(&cursor, end, line, sizeof(line)) ||
+        !parse_manifest_number(line, &count) || count > 0x7FFFFFFFu) {
+        set_files_error("the easyos-files module is malformed");
+        return -1;
+    }
+
+    for (uint64_t index = 0; index < count; index++) {
+        uint64_t size = 0;
+        if (!read_manifest_line(&cursor, end, line, sizeof(line)) ||
+            !parse_manifest_number(line, &size)) {
+            set_files_error("the easyos-files module is malformed");
+            return -1;
+        }
+        if (!read_manifest_line(&cursor, end, line, sizeof(line)) ||
+            !manifest_path_ok(line)) {
+            set_files_error("the easyos-files module is malformed");
+            return -1;
+        }
+
+        /* Target: '/' + the manifest path (the host keeps paths <= 254
+         * bytes, so the target always fits FS_MAX_PATH). */
+        char target[FS_MAX_PATH];
+        size_t path_length = strlen(line);
+        target[0] = '/';
+        memcpy(target + 1, line, path_length);
+        target[path_length + 1] = '\0';
+
+        const char *data = cursor;
+        if ((uint64_t)(end - data) < size) {
+            set_files_error("the easyos-files module is malformed");
+            return -1;
+        }
+        if (!ensure_directory_chain(target)) {
+            set_files_error("could not create a folder on the disk");
+            return -1;
+        }
+        if (!fs_write_file(target, data, (size_t)size)) {
+            set_files_error(files_write_error(target));
+            return -1;
+        }
+        cursor += size;
+    }
+
+    set_files_error("");
+    return (int)count;
+}

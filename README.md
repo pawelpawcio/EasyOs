@@ -58,12 +58,16 @@ setup is needed for it to work.
 - **FAT filesystem + ATA disk** - writable FAT12/FAT16/FAT32 driver with
   path lookup, directory listing, whole-file reads, directory creation and
   file writing/replacement, 8.3 and VFAT long file names, MBR partition
-  mounting and `fs_format()` (MBR + FAT16 partition). The polling ATA PIO
-  driver supports reads, writes and cache flush. No heap: you pass the entry
-  array and the file buffer.
+  mounting and `fs_format()`, which splits a disk into a small boot
+  partition and a large data partition. The polling ATA PIO driver supports
+  reads, writes and cache flush. No heap: you pass the entry array and the
+  file buffer.
 - **Disk installation** - `easyos_install()` writes the running kernel, Limine
-  configuration, BIOS stage, UEFI loader and BIOS boot code to a formatted
-  disk, so the system boots directly from that disk in BIOS or UEFI QEMU.
+  configuration, BIOS stage, UEFI loader and BIOS boot code to the boot
+  partition of a formatted disk, so the system boots directly from that disk
+  in BIOS or UEFI QEMU; `easyos_install_files()` puts the project's data
+  files on the data partition, where ordinary file operations can never
+  damage the boot volume.
 - **No heap, no libc** - all buffers are static or supplied by Limine, and
   the library builds with `-nostdlib`.
 - **Example build scripts** - `build.bat` builds `libeasyos.a`, three
@@ -168,14 +172,16 @@ and every `installer\*.c` becomes `build\installer.elf`. It also packs
 everything under `files\` into `build\files.bin` and carries it on the ISO as
 the Limine module `easyos-files`. The resulting `build\easyos.iso` boots the
 **installer** and carries the kernel as the Limine module `easyos-kernel`.
-Inside the installer, `format` writes an MBR + FAT16 partition and `install`
-writes the kernel compiled from `kernel\`, the Limine files and the BIOS boot
-code to the disk, plus the data files from `files\` at the volume root (their
-folder structure is recreated: `files\docs\a.txt` becomes `/docs/a.txt`) - so
-the installed disk boots the kernel and carries your files, never the
-installer (the installer also rewrites `/boot/limine/limine.conf` on the disk
-so it boots the kernel). Kernels that call `easyos_install()` themselves can
-copy the data files with `easyos_install_files()`. `easyos build` also
+Inside the installer, `format` writes an MBR with two FAT16 partitions - a
+16 MiB boot partition at LBA 2048 and a data partition covering the rest of
+the disk - and `install` writes the kernel compiled from `kernel\`, the
+Limine files and the BIOS boot code to the boot partition, plus the data
+files from `files\` onto the data partition at its root (their folder
+structure is recreated: `files\docs\a.txt` becomes `/docs/a.txt`) - so the
+installed disk boots the kernel and carries your files, never the installer
+(the installer also rewrites `/boot/limine/limine.conf` on the boot
+partition so it boots the kernel). Kernels that call `easyos_install()`
+themselves can copy the data files with `easyos_install_files()`. `easyos build` also
 generates `build\limine-bios.bin` (like `build.bat` does) and accepts
 `easyos build clean` to remove the `build\` folder. Projects that still have
 a single `main.c` in the project root keep building the old way: that kernel
@@ -364,10 +370,12 @@ run.bat shell disk
 ```
 
 At the `easyos>` prompt type `setup` (or `format MYLABEL` followed by
-`install`). `format` writes an MBR and a FAT16 partition starting at LBA 2048
-(1 MiB), mounts it as `ata0p1`, and `install` writes the boot files and the
-Limine BIOS boot code. The shell then reports that the system is installed.
-Close QEMU and boot the installed disk without any ISO:
+`install`). `format` writes an MBR with two FAT16 partitions - a 16 MiB boot
+partition starting at LBA 2048 (1 MiB) and a data partition covering the rest
+of the disk - mounts the data partition as `ata0p2`, and `install` writes the
+boot files and the Limine BIOS boot code to the boot partition. The shell then
+reports that the system is installed. Close QEMU and boot the installed disk
+without any ISO:
 
 ```
 run.bat bootdisk
@@ -375,10 +383,11 @@ run.bat bootdisk
 
 `run.bat bootdisk` deliberately does not rebuild, so the installed
 `build\disk.img` is preserved. The installed disk boots in BIOS and UEFI
-QEMU, mounts its FAT16 partition as `ata0p1`, and `install` can be run again
-from the installed system to refresh the boot files. A 16 MiB disk is enough
-for the demo; disks from 4 MiB up to 128 GiB are supported (`format` uses a
-FAT16 partition covering at most the first ~2 GiB on larger disks).
+QEMU, mounts its data partition as `ata0p2`, and `install` can be run again
+from the installed system to refresh the boot files. Disks from 4 MiB up to
+128 GiB are supported: disks of about 21 MiB or more get the two-partition
+layout, smaller ones the legacy single-partition layout, and `format` caps a
+FAT16 partition at the first ~2 GiB on larger disks.
 
 Manual BIOS boot:
 
@@ -520,8 +529,8 @@ an ISO.
 | `events`, `event` | Drain and print raw key events (arrows, F1-F12, modifiers) |
 | `colors`, `colours` | Print the console colour palette |
 | `disk`, `disks`, `mount` | ATA disks and mounted FAT filesystem information |
-| `format [label]`, `fmt` | Format the first ATA disk (MBR + FAT16 partition at LBA 2048) and mount it |
-| `install` | Write EasyOs boot files and Limine BIOS boot code to the first ATA disk |
+| `format [label]`, `fmt` | Format the first ATA disk (MBR + boot + data partitions) and mount the data partition |
+| `install` | Write EasyOs boot files and Limine BIOS boot code to the first ATA disk's boot partition |
 | `setup [label]` | Format the first ATA disk and install EasyOs on it |
 | `ls [path]`, `dir` | List a FAT directory (default: root) |
 | `cat <file>`, `type` | Print a file from the FAT disk |
@@ -818,7 +827,8 @@ bool fs_mkdir(const char *path);
 bool fs_write_file(const char *path, const void *data, size_t size);
 
 bool fs_init(void);
-bool fs_mount(struct block_device *device);
+bool fs_mount(struct block_device *device);      // data partition (last FAT one)
+bool fs_mount_boot(struct block_device *device); // boot partition (first FAT one)
 void fs_unmount(void);
 bool fs_is_mounted(void);
 struct block_device *fs_device(void);
@@ -838,24 +848,37 @@ long long fs_file_size(const char *path);
 ```
 
 - `fs_format(device, label)` formats a writable 512-byte-sector disk of at
-  least 4 MiB: it writes an MBR with one active FAT16 partition (slot 0, type
-  `0x0E`, start LBA 2048 / 1 MiB), a FAT16 BPB and boot sector at LBA 2048,
-  zeroed FAT copies and root directory, flushes the cache and mounts the new
-  partition. `label` is the 11-character volume label copied to the BPB
-  (lowercase is uppercased, non-ASCII becomes `_`); `NULL` or `""` means
+  least 4 MiB. On disks of about 21 MiB or more it writes an MBR with two
+  FAT16 partitions (type `0x0E`): an active **boot** partition at LBA 2048
+  (16 MiB, for the kernel and the Limine files) and a **data** partition
+  covering the rest of the disk, each with its own FAT16 BPB and boot sector,
+  zeroed FAT copies and root directory. Smaller disks keep the legacy
+  single-partition layout (one active FAT16 partition at LBA 2048). The LBA
+  range before the first partition (including the Limine BIOS stage 2 at LBA
+  8) stays unpartitioned. `label` is the 11-character volume label copied to
+  the data partition's BPB (lowercase is uppercased, non-ASCII becomes `_`);
+  `NULL` or `""` means `"EASYOS"`; the boot partition is always labelled
   `"EASYOS"`. The cluster size is chosen automatically (sectors per cluster
   4, 2, 1, then 8, 16, 32 or 64 as needed to fit the FAT16 cluster range).
-  Disks larger than the FAT16 limit (about 2 GiB with 32 KiB clusters) get a
-  partition covering at most the first ~2 GiB. Returns `false` on a disk
-  smaller than 4 MiB, a read-only or non-512-byte device, or a write error.
+  Partitions larger than the FAT16 limit (about 2 GiB with 32 KiB clusters)
+  cover at most the first ~2 GiB. On success the data volume is mounted and
+  `true` is returned; `false` on a disk smaller than 4 MiB, a read-only or
+  non-512-byte device, or a write error.
 - `fs_init()` probes the ATA disks (`ata_init()`), tries `fs_mount()` on each
   one and keeps the first device that carries a valid FAT volume. It returns
   `false` if there is no disk or no supported filesystem. `fs_mount()` can
   also be used directly with any `struct block_device`.
-- `fs_mount()` accepts a raw FAT volume at sector 0, or an MBR disk with a
-  FAT partition (types `0x01`, `0x04`, `0x06`, `0x0B`, `0x0C`, `0x0E`). On an
-  MBR disk the first such partition is mounted through a partition wrapper
-  device; `fs_device()` reports it as `<disk>p1` (for example `ata0p1`).
+- `fs_mount()` accepts a raw FAT volume at sector 0, or an MBR disk with FAT
+  partitions (types `0x01`, `0x04`, `0x06`, `0x0B`, `0x0C`, `0x0E`). On an
+  MBR disk the **last** valid FAT partition is mounted through a partition
+  wrapper device; `fs_device()` reports it as `<disk>p<N>` (for example
+  `ata0p2`). On a disk formatted by `fs_format()` that is the data
+  partition, so ordinary file operations never touch the boot volume; on a
+  legacy single-partition disk it is that partition.
+- `fs_mount_boot()` mounts the **first** FAT partition of an MBR disk (the
+  boot partition on an `fs_format()` disk). `easyos_install()` uses it to
+  write the kernel and the Limine files; a raw volume without an MBR is
+  mounted directly, like with `fs_mount()`.
 - Paths are relative to the volume root (`"/"` or `""` is the root), may use
   `/` or `\` as separators, and are matched case-insensitively for both 8.3
   and VFAT long names. Paths are limited to `FS_MAX_PATH` bytes.
@@ -896,6 +919,9 @@ long long fs_file_size(const char *path);
 ```c
 bool easyos_install(struct block_device *device);
 const char *easyos_install_error(void);
+
+int easyos_install_files(struct block_device *device);
+const char *easyos_install_files_error(void);
 ```
 
 `easyos_install(device)` installs the running EasyOs system onto a whole
@@ -906,10 +932,12 @@ disk formatted by `fs_format()`:
   `limine-bios.sys` (`limine-bios-sys`), the BIOS boot blob
   `limine-bios.bin` (`limine-bios-boot`) and `BOOTX64.EFI` (`uefi-loader`).
   Modules are matched by `module_string` tag first, then by path suffix.
-- It mounts the disk's FAT partition, creates `/boot`, `/boot/limine`,
-  `/EFI` and `/EFI/BOOT`, and writes `/boot/easyos.elf`,
+- It mounts the disk's boot partition (`fs_mount_boot()`: the first FAT
+  partition, the active one on an `fs_format()` disk), creates `/boot`,
+  `/boot/limine`, `/EFI` and `/EFI/BOOT`, and writes `/boot/easyos.elf`,
   `/boot/limine/limine.conf`, `/boot/limine/limine-bios.sys`,
-  `/boot/limine/limine-bios.bin` and `/EFI/BOOT/BOOTX64.EFI`.
+  `/boot/limine/limine-bios.bin` and `/EFI/BOOT/BOOTX64.EFI` - the data
+  partition is left untouched.
 - It installs the Limine BIOS boot code from `limine-bios.bin` (generated by
   `tools/mkboot.c` with `limine.exe bios-install`): the first 440 bytes go
   to the MBR at LBA 0 (only the boot code is replaced; the partition table
@@ -924,18 +952,19 @@ Because the same files are listed as Limine modules, `install` also works
 from an already installed disk to refresh the boot files. The resulting disk
 boots in BIOS and UEFI QEMU without an ISO (`run.bat bootdisk`).
 
-`easyos_install_files()` installs the project's extra data files: the
+`easyos_install_files(device)` installs the project's extra data files: the
 `easyos` tool packs everything under the project's `files\` folder into
 `build\files.bin` and the ISO carries it as the Limine module `easyos-files`
 (a small manifest of `<size>\n<path>\n<bytes>` records). The function finds
-that module, recreates the folder structure at the FAT volume root
-(`files\docs\a.txt` becomes `/docs/a.txt`) and writes each file. It returns
-the number of files written; when the boot media carries no such module (a
-project without a `files\` folder, or a refresh install) it writes nothing
-and returns `0`, which is not an error. `easyos_install_files_error()`
-returns a human-readable reason for the last failure (never `NULL`). The
-installer template created by `easyos init` calls it right after
-`easyos_install()`.
+that module, mounts the disk's data partition (`fs_mount()`: the last FAT
+partition, so the files never land on the boot volume), recreates the folder
+structure at the volume root (`files\docs\a.txt` becomes `/docs/a.txt`) and
+writes each file. It returns the number of files written; when the boot
+media carries no such module (a project without a `files\` folder, or a
+refresh install) it writes nothing and returns `0`, which is not an error.
+`easyos_install_files_error()` returns a human-readable reason for the last
+failure (never `NULL`). The installer template created by `easyos init`
+calls it right after `easyos_install()`.
 
 ## Using EasyOs in your own kernel
 
@@ -1034,12 +1063,16 @@ installer template created by `easyos init` calls it right after
   `/boot/limine/limine-bios.bin`, `/boot/easyos.elf`,
   `/EFI/BOOT/BOOTX64.EFI`. The ISO is hybrid, so it boots from CD-ROM in BIOS
   and UEFI (OVMF) QEMU.
-- **Installed disk layout**: MBR at LBA 0 (active partition slot 0, type
-  `0x0E`, start LBA 2048 / 1 MiB); Limine BIOS stage 2 at LBA 8..58 and the
-  Limine MBR boot code in bytes 0..439 of LBA 0; FAT16 partition with its BPB
-  at LBA 2048 and files `/boot/easyos.elf`, `/boot/limine/limine.conf`,
+- **Installed disk layout**: MBR at LBA 0 with two partitions - slot 0 the
+  active boot partition (type `0x0E`, start LBA 2048 / 1 MiB, 16 MiB) and
+  slot 1 the data partition (type `0x0E`, start LBA 34816, the rest of the
+  disk); Limine BIOS stage 2 at LBA 8..58 and the Limine MBR boot code in
+  bytes 0..439 of LBA 0; the boot partition holds a FAT16 BPB at LBA 2048 and
+  the files `/boot/easyos.elf`, `/boot/limine/limine.conf`,
   `/boot/limine/limine-bios.sys`, `/boot/limine/limine-bios.bin`,
-  `/EFI/BOOT/BOOTX64.EFI`. `build/limine-bios.bin` is generated at build time
+  `/EFI/BOOT/BOOTX64.EFI`; the data partition holds the project's `files\`
+  contents at its root. Disks under about 21 MiB keep the legacy
+  single-partition layout. `build/limine-bios.bin` is generated at build time
   by running `limine.exe bios-install` on a scratch image in `tools/mkboot.c`
   and extracting the boot code (`[0..440)`) and stage 2 (from offset
   `0x1000`).
@@ -1062,9 +1095,10 @@ installer template created by `easyos init` calls it right after
 - Filesystem support is writable FAT12/FAT16/FAT32 with 8.3 and VFAT long
   file names, but there is no delete, rename, truncate/append or directory
   removal API, and replacing a file is not atomic (the old entry is removed
-  before the new data is written). Formatting and installation create a FAT16
-  volume with an MBR partition at LBA 2048 only: no GPT, no multiple
-  partitions, no exFAT/NTFS/ext2, and no ISO 9660 reading from the boot CD.
+  before the new data is written). Formatting and installation create FAT16
+  volumes with an MBR partition table (boot + data partitions at LBA 2048 /
+  34816): no GPT, no extended/logical partitions, no exFAT/NTFS/ext2, and no
+  ISO 9660 reading from the boot CD.
   Write/create paths are tested on FAT16; FAT12/FAT32 writes use the same
   code but are not covered by the current QEMU tests.
 - The ATA driver only handles the primary IDE bus in legacy PIO LBA28 mode
@@ -1102,17 +1136,24 @@ Tested on QEMU 11.1.94 with BIOS and UEFI (OVMF) boot:
   folder, spaces and long names converted to 8.3 with `~1` suffix),
 - hand-built FAT12 (1.44 MiB floppy layout) and FAT32 (40 MiB) images
   attached as IDE disks: mounted, listed and read correctly,
-- `fs_format()` + `fs_mkdir()` + `fs_write_file()` via the shell's
-  `format` / `install` / `setup` commands: 4, 8, 16, 130 and 2500 MiB disks
-  formatted (the 2500 MiB disk gets a ~2 GiB FAT16 partition), a 3 MiB disk
-  rejected, MBR partition and FAT copies verified, installed files compared
-  byte-for-byte with the build artifacts, and VFAT long names
+- `fs_format()` via the installer's `format` command and the shell's
+  `format`: 3, 4, 8, 64, 130 and 2500 MiB disks - the 3 MiB disk is
+  rejected, 4 and 8 MiB disks keep the legacy single-partition layout,
+  larger disks get the boot (16 MiB, active, LBA 2048) + data (LBA 34816)
+  layout, with the data partition capped at ~2 GiB on the 2500 MiB disk;
+  MBR entries, BPBs, volume labels and FAT copies verified,
+- two-partition install from the build ISO (an `easyos init` project): the
+  kernel, `limine.conf`, the Limine files and `BOOTX64.EFI` land on the
+  boot partition and the project's `files\` contents (subfolders, a binary
+  file) on the data partition - contents compared against the build
+  artifacts, nothing written to the wrong partition, and VFAT long names
   (`limine.conf`, `limine-bios.sys`, `limine-bios.bin`) listed and read,
-- BIOS boot of the installed disk alone (no ISO): mounts `FAT16` on
-  `ata0p1`, shell `info`, `disk`, `ls`, `cat` work, and running `install`
-  again from the installed system refreshes the files,
-- UEFI (OVMF) boot of the installed disk alone: the UEFI loader finds the
-  FAT16 partition and the shell works the same way,
+- BIOS boot of the installed two-partition disk alone (no ISO): Limine
+  loads the kernel from the boot partition, the kernel answers console
+  input (framebuffer screenshots before/after typing), and running
+  `install` again from the installed system refreshes the boot files,
+- UEFI (OVMF) boot of the installed disk alone: the kernel boots and
+  answers input the same way,
 - error paths: `format` on a disk under 4 MiB, `install` with no disk,
   `install` on an unformatted disk and shell commands with no filesystem.
 
@@ -1172,10 +1213,10 @@ promised; contributions and pull requests are welcome. The list doubles as a
 - [ ] **VFS and more disks**: a small VFS layer on top of `block_device`
       (open/read/seek, multiple mounts), AHCI/PCIe (SATA), NVMe and virtio-blk
       drivers, reading the boot ISO (ISO 9660), GPT partition parsing and
-      multi-partition selection.
+      extended/logical partitions.
 - [x] **Writable FAT filesystem and format**: create/write/replace files and
       directories, VFAT LFN creation, FAT12/FAT16/FAT32 entry updates, MBR +
-      FAT16 formatting and `easyos_install()` on a disk.
+      FAT16 boot/data partition formatting and `easyos_install()` on a disk.
 - [ ] **FAT maintenance**: delete/rename, truncate/append, timestamps,
       transactional file replacement, and write tests for FAT12/FAT32.
 - [x] **VFAT long file names (ASCII)**: read and create LFN entries with 8.3

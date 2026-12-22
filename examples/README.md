@@ -44,8 +44,9 @@ or simply `run.bat`.
 ## files/
 
 `main.c` is another single-file kernel. It calls `easyos_init(fb)` and then
-`fs_init()`, which probes the primary IDE bus and mounts the first FAT
-filesystem it finds. It prints the filesystem type, total size and free
+`fs_init()`, which probes the primary IDE bus and mounts the FAT filesystem
+of the first disk it finds (the data partition on a two-partition disk).
+It prints the filesystem type, total size and free
 space, lists `/` and `DOCS` with `fs_list()`, and reads `HELLO.TXT` with
 `fs_read_file()`. Without a disk it prints a hint to use `run.bat files`.
 Only the library's FAT, block and ATA code is used; no extra assembly or
@@ -102,7 +103,7 @@ run again from the installed system.
 | `events`, `event` | drain and print raw key events (arrows, F1-F12, modifiers) |
 | `colors`, `colours` | print the console colour palette |
 | `disk`, `disks`, `mount` | ATA disks and mounted FAT filesystem information |
-| `format [label]`, `fmt` | format the first ATA disk (MBR + FAT16 partition at LBA 2048) and mount it |
+| `format [label]`, `fmt` | format the first ATA disk (MBR + boot + data partitions) and mount the data partition |
 | `install` | write EasyOs boot files and Limine BIOS boot code to the first ATA disk |
 | `setup [label]` | format the first ATA disk and install EasyOs on it |
 | `ls [path]`, `dir` | list a FAT directory (default: root) |

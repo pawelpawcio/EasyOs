@@ -3,9 +3,11 @@
  *
  * easyos_install() writes the files carried as Limine modules (the running
  * kernel ELF, the Limine config and BIOS stage 3, the UEFI loader and the
- * host-generated BIOS boot blob) to a disk formatted with fs_format(), then
- * installs the Limine BIOS boot code in the MBR and at LBA 8. The result
- * boots in QEMU (BIOS or UEFI) directly from the disk.
+ * host-generated BIOS boot blob) to the boot partition of a disk formatted
+ * with fs_format(), then installs the Limine BIOS boot code in the MBR and
+ * at LBA 8. The result boots in QEMU (BIOS or UEFI) directly from the disk.
+ * easyos_install_files() copies the project's data files onto the data
+ * partition, so file operations can never damage the boot volume.
  *
  * The boot blob layout is: [0..440) the MBR boot code, zero padding up to
  * file offset 0x1000, and from 0x1000 the Limine BIOS stage 2. tools/mkboot.c
@@ -190,8 +192,8 @@ bool easyos_install(struct block_device *device) {
         return false;
     }
 
-    if (!fs_mount(device)) {
-        set_error("disk has no FAT partition; format it with fs_format() first");
+    if (!fs_mount_boot(device)) {
+        set_error("disk has no boot partition; format it with fs_format() first");
         return false;
     }
     if (fs_device() == device) {
@@ -262,10 +264,13 @@ bool easyos_install(struct block_device *device) {
  *   <file count>\n
  *   then, per file:  <byte size>\n<relative path>\n<raw bytes>
  *
- * easyos_install_files() writes those files onto the mounted FAT volume,
+ * easyos_install_files(device) mounts the data partition of device (the
+ * last FAT partition on a disk formatted by fs_format(), or the only
+ * volume on a raw/single-partition disk) and writes those files there,
  * recreating the folder structure at the volume root (files\docs\a.txt
  * becomes /docs/a.txt). The installer template calls it right after
- * easyos_install(); it also works after fs_format() or fs_mount().
+ * easyos_install(); on a two-partition disk this keeps the data files
+ * away from the boot volume.
  */
 
 #define EXTRA_FILES_TAG    "easyos-files"
@@ -380,7 +385,7 @@ static bool ensure_directory_chain(char *path) {
     return true;
 }
 
-int easyos_install_files(void) {
+int easyos_install_files(struct block_device *device) {
     set_files_error("");
 
     const struct limine_module_response *response = module_request.response;
@@ -392,8 +397,16 @@ int easyos_install_files(void) {
         return 0;
     }
 
-    if (!fs_is_mounted()) {
-        set_files_error("the filesystem is not mounted");
+    if (device == NULL || device->read == NULL || device->write == NULL) {
+        set_files_error("no writable disk to install the data files on");
+        return -1;
+    }
+    if (!fs_mount(device)) {
+        set_files_error("could not mount the data partition of the disk");
+        return -1;
+    }
+    if (fs_is_read_only()) {
+        set_files_error("the mounted filesystem is read-only");
         return -1;
     }
 

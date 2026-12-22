@@ -7,9 +7,15 @@
  * Short 8.3 names and VFAT long file name (LFN) entries are both read; names
  * that do not fit 8.3 are created with LFN entries (and an 8.3 alias).
  *
- * fs_format() creates an MBR partition table with one active FAT16 partition
- * starting at LBA 2048 (1 MiB) and mounts it. Disks with an MBR and a FAT
- * partition are mounted through a partition wrapper device.
+ * fs_format() creates an MBR partition table with two FAT16 partitions: a
+ * small active boot partition at LBA 2048 (16 MiB, for the kernel and the
+ * Limine files) and a data partition covering the rest of the disk; it
+ * mounts the data partition. Disks too small for the split (under about
+ * 21 MiB) keep the old single-partition layout. fs_mount() prefers the
+ * data partition (the second FAT one on a disk) so ordinary file operations
+ * never touch the boot volume; fs_mount_boot() mounts the boot partition
+ * for easyos_install(). Partitions are mounted through a partition wrapper
+ * device.
  *
  * No heap is used: the caller supplies the entry array and the file buffer,
  * and the driver keeps a few small static sector buffers and caches.
@@ -29,6 +35,14 @@
 #define FORMAT_MIN_DISK_SECTORS  8192u
 #define FAT16_MIN_CLUSTERS       4085u
 #define FAT16_MAX_CLUSTERS       65524u
+
+/* Split layout: a 16 MiB boot partition at LBA 2048 plus a data partition
+ * covering the rest of the disk. Disks below FORMAT_SPLIT_MIN_SECTORS keep
+ * the old single-partition layout. */
+#define FORMAT_BOOT_PART_SECTORS  32768u
+#define FORMAT_DATA_MIN_SECTORS   8192u
+#define FORMAT_SPLIT_MIN_SECTORS  (FORMAT_PARTITION_LBA + FORMAT_BOOT_PART_SECTORS \
+                                   + FORMAT_DATA_MIN_SECTORS)
 
 #define LFN_MAX_CHUNKS           20u
 #define LFN_MAX_CHARS            255u
@@ -1711,6 +1725,135 @@ static bool zero_sectors_at(struct block_device *device, uint64_t lba,
     return true;
 }
 
+static void sanitize_volume_label(const char *label, char out[11]) {
+    memset(out, ' ', 11);
+    const char *source = (label != NULL && label[0] != '\0') ? label : "EASYOS";
+    for (size_t i = 0; i < 11u && source[i] != '\0'; i++) {
+        char character = source[i];
+        if (character >= 'a' && character <= 'z') {
+            character = (char)(character - 'a' + 'A');
+        }
+        if ((unsigned char)character < 0x20u
+         || (unsigned char)character > 0x7Eu) {
+            character = '_';
+        }
+        out[i] = character;
+    }
+}
+
+/* Write one FAT16 volume (boot sector, both FAT copies, empty root
+ * directory) starting at part_lba; label becomes the volume label. */
+static bool write_fat_volume(struct block_device *device, uint64_t part_lba,
+                             const struct format_geometry *geometry,
+                             const char *label) {
+    uint8_t boot[FAT_SECTOR_SIZE];
+    memset(boot, 0, sizeof(boot));
+    boot[0] = 0xEB;
+    boot[1] = 0x3C;
+    boot[2] = 0x90;
+    memcpy(boot + 3, "EASYOS  ", 8);
+    wr16(boot + 11, FAT_SECTOR_SIZE);
+    boot[13] = geometry->sectors_per_cluster;
+    wr16(boot + 14, FORMAT_RESERVED_SECTORS);
+    boot[16] = FORMAT_FAT_COUNT;
+    wr16(boot + 17, FORMAT_ROOT_ENTRIES);
+    if (geometry->part_sectors < 65536u) {
+        wr16(boot + 19, (uint16_t)geometry->part_sectors);
+    } else {
+        wr32(boot + 32, geometry->part_sectors);
+    }
+    boot[21] = 0xF8;
+    wr16(boot + 22, (uint16_t)geometry->fat_sectors);
+    wr16(boot + 24, 63);
+    wr16(boot + 26, 255);
+    wr32(boot + 28, (uint32_t)part_lba);
+    boot[36] = 0x80;
+    boot[37] = 0x00;
+    boot[38] = 0x29;
+    wr32(boot + 39, 0x45415359u);
+
+    char volume_label[11];
+    sanitize_volume_label(label, volume_label);
+    memcpy(boot + 43, volume_label, 11);
+    memcpy(boot + 54, "FAT16   ", 8);
+    boot[510] = 0x55;
+    boot[511] = 0xAA;
+
+    if (!block_write(device, part_lba, 1, boot)) {
+        return false;
+    }
+
+    uint64_t fat_lba = part_lba + FORMAT_RESERVED_SECTORS;
+    uint32_t total_fat_sectors =
+        (uint32_t)FORMAT_FAT_COUNT * geometry->fat_sectors;
+    if (!zero_sectors_at(device, fat_lba, total_fat_sectors)) {
+        return false;
+    }
+    for (uint32_t copy = 0; copy < FORMAT_FAT_COUNT; copy++) {
+        uint8_t fat_sector[FAT_SECTOR_SIZE];
+        memset(fat_sector, 0, sizeof(fat_sector));
+        wr16(fat_sector, 0xFFF8);
+        wr16(fat_sector + 2, 0xFFFF);
+        uint64_t lba = fat_lba + (uint64_t)copy * geometry->fat_sectors;
+        if (!block_write(device, lba, 1, fat_sector)) {
+            return false;
+        }
+    }
+
+    uint64_t root_lba = fat_lba + total_fat_sectors;
+    if (!zero_sectors_at(device, root_lba, FORMAT_ROOT_SECTORS)) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Two-partition layout for disks of at least FORMAT_SPLIT_MIN_SECTORS: a
+ * small active boot partition at LBA 2048 (the kernel and the Limine
+ * files) and a data partition covering the rest of the disk. The LBA range
+ * before the first partition (including the Limine BIOS stage 2 at LBA 8)
+ * stays unpartitioned. Leaves the data partition mounted.
+ */
+static bool fs_format_split(struct block_device *device, const char *label) {
+    uint64_t data_lba = FORMAT_PARTITION_LBA + FORMAT_BOOT_PART_SECTORS;
+    uint64_t data_available64 = device->sector_count - data_lba;
+    uint32_t data_available = data_available64 > 0xFFFFFFFFu
+                                  ? 0xFFFFFFFFu : (uint32_t)data_available64;
+
+    struct format_geometry boot_geometry;
+    struct format_geometry data_geometry;
+    if (!choose_format_geometry(FORMAT_BOOT_PART_SECTORS, &boot_geometry)
+     || !choose_format_geometry(data_available, &data_geometry)) {
+        return false;
+    }
+
+    uint8_t sector[FAT_SECTOR_SIZE];
+    memset(sector, 0, sizeof(sector));
+    sector[446] = 0x80;                  /* the boot partition is active */
+    sector[446 + 4] = 0x0E;
+    wr32(sector + 446 + 8, FORMAT_PARTITION_LBA);
+    wr32(sector + 446 + 12, FORMAT_BOOT_PART_SECTORS);
+    uint8_t *data_entry = sector + 446 + 16u;
+    data_entry[4] = 0x0E;
+    wr32(data_entry + 8, (uint32_t)data_lba);
+    wr32(data_entry + 12, data_geometry.part_sectors);
+    sector[510] = 0x55;
+    sector[511] = 0xAA;
+    if (!block_write(device, 0, 1, sector)) {
+        return false;
+    }
+
+    if (!write_fat_volume(device, FORMAT_PARTITION_LBA, &boot_geometry,
+                          "EASYOS")
+     || !write_fat_volume(device, data_lba, &data_geometry, label)) {
+        return false;
+    }
+    if (!block_flush(device)) {
+        return false;
+    }
+    return fs_mount(device);  /* the last FAT partition: the data volume */
+}
+
 bool fs_format(struct block_device *device, const char *label) {
     if (device == NULL || device->read == NULL || device->write == NULL
      || device->sector_size != FAT_SECTOR_SIZE
@@ -1721,6 +1864,14 @@ bool fs_format(struct block_device *device, const char *label) {
         return false;
     }
 
+    fs_unmount();
+
+    if (device->sector_count >= FORMAT_SPLIT_MIN_SECTORS) {
+        return fs_format_split(device, label);
+    }
+
+    /* Small disk: the legacy single-partition layout - one active FAT16
+     * partition at LBA 2048 covering the rest of the disk. */
     uint64_t available64 = device->sector_count - FORMAT_PARTITION_LBA;
     uint32_t available = available64 > 0xFFFFFFFFu
                              ? 0xFFFFFFFFu : (uint32_t)available64;
@@ -1728,8 +1879,6 @@ bool fs_format(struct block_device *device, const char *label) {
     if (!choose_format_geometry(available, &geometry)) {
         return false;
     }
-
-    fs_unmount();
 
     uint8_t sector[FAT_SECTOR_SIZE];
     memset(sector, 0, sizeof(sector));
@@ -1743,84 +1892,53 @@ bool fs_format(struct block_device *device, const char *label) {
         return false;
     }
 
-    uint8_t boot[FAT_SECTOR_SIZE];
-    memset(boot, 0, sizeof(boot));
-    boot[0] = 0xEB;
-    boot[1] = 0x3C;
-    boot[2] = 0x90;
-    memcpy(boot + 3, "EASYOS  ", 8);
-    wr16(boot + 11, FAT_SECTOR_SIZE);
-    boot[13] = geometry.sectors_per_cluster;
-    wr16(boot + 14, FORMAT_RESERVED_SECTORS);
-    boot[16] = FORMAT_FAT_COUNT;
-    wr16(boot + 17, FORMAT_ROOT_ENTRIES);
-    if (geometry.part_sectors < 65536u) {
-        wr16(boot + 19, (uint16_t)geometry.part_sectors);
-    } else {
-        wr32(boot + 32, geometry.part_sectors);
-    }
-    boot[21] = 0xF8;
-    wr16(boot + 22, (uint16_t)geometry.fat_sectors);
-    wr16(boot + 24, 63);
-    wr16(boot + 26, 255);
-    wr32(boot + 28, FORMAT_PARTITION_LBA);
-    boot[36] = 0x80;
-    boot[37] = 0x00;
-    boot[38] = 0x29;
-    wr32(boot + 39, 0x45415359u);
-
-    char volume_label[11];
-    memset(volume_label, ' ', sizeof(volume_label));
-    const char *source = (label != NULL && label[0] != '\0') ? label : "EASYOS";
-    for (size_t i = 0; i < 11u && source[i] != '\0'; i++) {
-        char character = source[i];
-        if (character >= 'a' && character <= 'z') {
-            character = (char)(character - 'a' + 'A');
-        }
-        if ((unsigned char)character < 0x20u
-         || (unsigned char)character > 0x7Eu) {
-            character = '_';
-        }
-        volume_label[i] = character;
-    }
-    memcpy(boot + 43, volume_label, 11);
-    memcpy(boot + 54, "FAT16   ", 8);
-    boot[510] = 0x55;
-    boot[511] = 0xAA;
-
-    uint64_t part_lba = FORMAT_PARTITION_LBA;
-    if (!block_write(device, part_lba, 1, boot)) {
+    if (!write_fat_volume(device, FORMAT_PARTITION_LBA, &geometry, label)) {
         return false;
     }
-
-    uint64_t fat_lba = part_lba + FORMAT_RESERVED_SECTORS;
-    uint32_t total_fat_sectors = (uint32_t)FORMAT_FAT_COUNT * geometry.fat_sectors;
-    if (!zero_sectors_at(device, fat_lba, total_fat_sectors)) {
-        return false;
-    }
-    for (uint32_t copy = 0; copy < FORMAT_FAT_COUNT; copy++) {
-        uint8_t fat_sector[FAT_SECTOR_SIZE];
-        memset(fat_sector, 0, sizeof(fat_sector));
-        wr16(fat_sector, 0xFFF8);
-        wr16(fat_sector + 2, 0xFFFF);
-        uint64_t lba = fat_lba + (uint64_t)copy * geometry.fat_sectors;
-        if (!block_write(device, lba, 1, fat_sector)) {
-            return false;
-        }
-    }
-
-    uint64_t root_lba = fat_lba + total_fat_sectors;
-    if (!zero_sectors_at(device, root_lba, FORMAT_ROOT_SECTORS)) {
-        return false;
-    }
-
     if (!block_flush(device)) {
         return false;
     }
     return fs_mount(device);
 }
 
-bool fs_mount(struct block_device *device) {
+/*
+ * Validate the FAT volume that starts at start_lba on parent and spans at
+ * most sector_count sectors. On success the parsed geometry is returned;
+ * the wrapper device is only used for reads, so the global mount state is
+ * untouched.
+ */
+static bool probe_fat_volume(struct block_device *parent, uint64_t start_lba,
+                             uint64_t sector_count,
+                             struct volume_geometry *geometry) {
+    struct partition_device probe;
+    memset(&probe, 0, sizeof(probe));
+    probe.parent = parent;
+    probe.start_lba = start_lba;
+    probe.device.sector_size = FAT_SECTOR_SIZE;
+    probe.device.sector_count = sector_count;
+    probe.device.read = partition_read;
+    probe.device.context = &probe;
+
+    uint8_t part_boot[FAT_SECTOR_SIZE];
+    if (!block_read(&probe.device, 0, 1, part_boot)) {
+        return false;
+    }
+    if (part_boot[510] != 0x55 || part_boot[511] != 0xAA) {
+        return false;
+    }
+    return parse_bpb(part_boot, &probe.device, geometry);
+}
+
+/*
+ * Mount device: a raw FAT volume at sector 0 when it has one, otherwise the
+ * FAT partitions from the MBR table (types 0x01/0x04/0x06/0x0B/0x0C/0x0E).
+ * With boot_first false (fs_mount) the last valid FAT partition wins - on a
+ * disk formatted by fs_format() that is the data partition, so ordinary
+ * file operations never touch the boot volume; with boot_first true
+ * (fs_mount_boot) the first one wins - the boot partition.
+ */
+static bool mount_fat_partitions(struct block_device *device,
+                                 bool boot_first) {
     fs_unmount();
     if (device == NULL || device->read == NULL
      || device->sector_size != FAT_SECTOR_SIZE) {
@@ -1843,6 +1961,10 @@ bool fs_mount(struct block_device *device) {
         return true;
     }
 
+    bool found = false;
+    uint64_t part_start = 0;
+    uint32_t part_count = 0;
+    uint32_t part_index = 0;
     for (uint32_t index = 0; index < 4u; index++) {
         const uint8_t *entry = sector0 + 446u + index * 16u;
         uint8_t type = entry[4];
@@ -1861,23 +1983,36 @@ bool fs_mount(struct block_device *device) {
         if (count == 0) {
             continue;
         }
-        setup_partition(device, start, count, index);
-        uint8_t part_boot[FAT_SECTOR_SIZE];
-        if (!block_read(&g_partition.device, 0, 1, part_boot)) {
+        struct volume_geometry part_geometry;
+        if (!probe_fat_volume(device, start, count, &part_geometry)) {
             continue;
         }
-        if (part_boot[510] != 0x55 || part_boot[511] != 0xAA) {
-            continue;
+        part_start = start;
+        part_count = count;
+        part_index = index;
+        geometry = part_geometry;
+        found = true;
+        if (boot_first) {
+            break;
         }
-        if (!parse_bpb(part_boot, &g_partition.device, &geometry)) {
-            continue;
-        }
-        g_device = &g_partition.device;
-        apply_geometry(&geometry);
-        g_mounted = true;
-        return true;
     }
-    return false;
+    if (!found) {
+        return false;
+    }
+
+    setup_partition(device, part_start, part_count, part_index);
+    g_device = &g_partition.device;
+    apply_geometry(&geometry);
+    g_mounted = true;
+    return true;
+}
+
+bool fs_mount(struct block_device *device) {
+    return mount_fat_partitions(device, false);
+}
+
+bool fs_mount_boot(struct block_device *device) {
+    return mount_fat_partitions(device, true);
 }
 
 bool fs_init(void) {

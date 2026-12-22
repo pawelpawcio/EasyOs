@@ -41,13 +41,19 @@ struct fs_entry {
 };
 
 /*
- * Format a whole disk with an MBR partition table (one active FAT16
- * partition starting at LBA 2048, i.e. 1 MiB) and mount the new volume.
- * label is written as the FAT volume label (NULL or "" means "EASYOS").
+ * Format a whole disk with an MBR partition table and mount the new data
+ * volume. On disks of about 21 MiB or more the disk is split into two FAT16
+ * partitions: a small active boot partition at LBA 2048 (16 MiB, for the
+ * kernel and the Limine files) and a data partition covering the rest of
+ * the disk. Smaller disks keep the legacy single-partition layout (one
+ * active FAT16 partition at LBA 2048).
+ * label is written as the data volume's FAT volume label (NULL or "" means
+ * "EASYOS"; the boot volume is always labelled "EASYOS").
  * The device must be writable and use 512-byte sectors. Disks under about
- * 4 MiB are rejected; disks larger than the FAT16 limit (about 2 GiB with
- * 32 KiB clusters) use a partition covering the first ~2 GiB.
- * On success the formatted volume is mounted and true is returned.
+ * 4 MiB are rejected; partitions larger than the FAT16 limit (about 2 GiB
+ * with 32 KiB clusters) cover at most the first ~2 GiB.
+ * On success the data volume (or the only volume) is mounted and true is
+ * returned.
  */
 bool fs_format(struct block_device *device, const char *label);
 
@@ -70,11 +76,21 @@ bool fs_write_file(const char *path, const void *data, size_t size);
 bool fs_init(void);
 
 /* Mount a specific block device. The device must stay valid while mounted.
- * A raw FAT volume at sector 0 is mounted directly; on an MBR disk with a
- * FAT partition (types 0x01/0x04/0x06/0x0B/0x0C/0x0E) the first such
- * partition is mounted through a partition wrapper (fs_device() reports it
- * as "<disk>p1"). */
+ * A raw FAT volume at sector 0 is mounted directly; on an MBR disk with FAT
+ * partitions (types 0x01/0x04/0x06/0x0B/0x0C/0x0E) the last valid one is
+ * mounted through a partition wrapper (fs_device() reports it as
+ * "<disk>p<N>"). On a disk formatted by fs_format() that is the data
+ * partition, so ordinary file operations never touch the boot volume; on a
+ * legacy single-partition disk it is that partition. */
 bool fs_mount(struct block_device *device);
+
+/*
+ * Mount the boot partition of device (the first FAT partition of its MBR
+ * table; the raw volume when there is no MBR). fs_format() makes the first
+ * partition the small boot volume, and easyos_install() uses this to write
+ * the kernel and the Limine files without touching the data volume.
+ */
+bool fs_mount_boot(struct block_device *device);
 
 void fs_unmount(void);
 bool fs_is_mounted(void);

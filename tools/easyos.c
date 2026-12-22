@@ -13,9 +13,9 @@
  *
  * 'easyos init' splits the project into two code folders: kernel\ holds
  * the OS kernel (the examples/minimal style program) and installer\ holds
- * the installer, a small program with two commands: 'format' (MBR + FAT16)
- * and 'install' (writes the kernel compiled from kernel\, the Limine files
- * and the BIOS boot code to the disk). 'easyos build' compiles both
+ * the installer, a small program with two commands: 'format' (MBR + boot +
+ * data partitions) and 'install' (writes the kernel compiled from kernel\,
+ * the Limine files and the BIOS boot code to the disk's boot partition). 'easyos build' compiles both
  * folders into build\easyos.elf and build\installer.elf and packs
  * build\easyos.iso, which boots the installer and carries the kernel as
  * the Limine module "easyos-kernel"; the installer's 'install' command
@@ -27,9 +27,9 @@
  * A project also has a files\ folder for arbitrary data files: 'easyos
  * build' packs everything under files\ into build\files.bin and carries it
  * on the ISO as the Limine module "easyos-files"; the installer's
- * 'install' command copies those files onto the disk alongside the kernel
- * (easyos_install_files()), keeping their folder structure at the volume
- * root.
+ * 'install' command copies those files onto the disk's data partition
+ * (easyos_install_files()), keeping their folder structure at its root -
+ * the boot partition only ever receives the kernel and the Limine files.
  *
  * 'easyos build' / 'easyos run' work on the project in the current
  * directory and use the EasyOs SDK installed by install.bat (prebuilt
@@ -51,7 +51,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define EASYOS_VERSION "1.2.0"
+#define EASYOS_VERSION "1.3.0"
 #define PATH_BUF 1024
 #define CMD_BUF 8192
 
@@ -132,16 +132,18 @@ static const char TEMPLATE_INSTALLER_MAIN_C[] =
 " * Booted from the build ISO ('easyos build' / 'easyos run'). It is a small\n"
 " * installer with two commands:\n"
 " *\n"
-" *   format [label]   MBR + FAT16 partition on the first ATA disk\n"
+" *   format [label]   MBR + boot (16 MiB) + data partitions on the first\n"
+" *                    ATA disk\n"
 " *   install          write the kernel compiled from kernel\\, the Limine\n"
-" *                    files and the BIOS boot code to that disk, plus the\n"
-" *                    data files packed from the project's files\\ folder\n"
+" *                    files and the BIOS boot code to that disk's boot\n"
+" *                    partition, plus the data files packed from the\n"
+" *                    project's files\\ folder onto its data partition\n"
 " *\n"
 " * The kernel ELF arrives as the Limine module \"easyos-kernel\" (see the\n"
 " * module_path lines of the ISO limine.conf), so 'install' always installs\n"
 " * the kernel that 'easyos build' compiled from the kernel\\ folder - never\n"
 " * this installer itself. The files under files\\ arrive as the module\n"
-" * \"easyos-files\" and are copied onto the disk at the volume root,\n"
+" * \"easyos-files\" and are copied onto the data partition at its root,\n"
 " * keeping their folder structure (easyos_install_files()). After a\n"
 " * successful install the installer rewrites /boot/limine/limine.conf so\n"
 " * the installed disk boots the kernel; then 'easyos run bootdisk' starts\n"
@@ -182,7 +184,7 @@ static const char TEMPLATE_INSTALLER_MAIN_C[] =
 "static void print_help(void) {\n"
 "    console_write_line(\"EasyOs installer - commands:\");\n"
 "    console_write_line(\"  help            show this help\");\n"
-"    console_write_line(\"  format [label]  format the first ATA disk (MBR + FAT16)\");\n"
+"    console_write_line(\"  format [label]  format the first ATA disk (MBR + boot + data)\");\n"
 "    console_write_line(\"  install         install the kernel and data files\");\n"
 "    console_write_line(\"                  from the build ISO onto the disk\");\n"
 "    console_write_line(\"                  (format it first if needed)\");\n"
@@ -202,7 +204,7 @@ static const char TEMPLATE_INSTALLER_MAIN_C[] =
 "    if (disk == NULL) {\n"
 "        return;\n"
 "    }\n"
-"    console_printf(\"Formatting %s (%llu MiB): MBR + FAT16 partition at LBA 2048...\\n\",\n"
+"    console_printf(\"Formatting %s (%llu MiB): boot (16 MiB) + data partitions...\\n\",\n"
 "                   disk->name,\n"
 "                   (unsigned long long)(block_size_bytes(disk) / (1024u * 1024u)));\n"
 "    if (!fs_format(disk, label)) {\n"
@@ -240,11 +242,12 @@ static const char TEMPLATE_INSTALLER_MAIN_C[] =
 "\n"
 "    /*\n"
 "     * Copy the data files packed from the project's files\\ folder onto\n"
-"     * the disk. easyos_install_files() finds the \"easyos-files\" module,\n"
-"     * recreates the folder structure at the volume root and returns the\n"
-"     * file count, or -1 with easyos_install_files_error().\n"
+"     * the disk's data partition (easyos_install_files() mounts it, finds\n"
+"     * the \"easyos-files\" module, recreates the folder structure at the\n"
+"     * volume root and returns the file count, or -1 with\n"
+"     * easyos_install_files_error()).\n"
 "     */\n"
-"    int extra_files = easyos_install_files();\n"
+"    int extra_files = easyos_install_files(disk);\n"
 "    if (extra_files < 0) {\n"
 "        console_printf(\"Warning: the data files were not installed: %s\\n\",\n"
 "                       easyos_install_files_error());\n"
@@ -385,7 +388,8 @@ static const char TEMPLATE_LIMINE_CONF[] =
 "    module_path: boot():/EFI/BOOT/BOOTX64.EFI\n"
 "    module_string: uefi-loader\n"
 "    # Data files packed from the project's files\\ folder; a kernel that\n"
-"    # wants them copies them onto the disk with easyos_install_files().\n"
+"    # wants them copies them onto the disk's data partition with\n"
+"    # easyos_install_files().\n"
 "    module_path: boot():/boot/files.bin\n"
 "    module_string: easyos-files\n";
 
@@ -436,7 +440,8 @@ static const char TEMPLATE_LIMINE_CONF_SPLIT[] =
 "    module_path: boot():/EFI/BOOT/BOOTX64.EFI\n"
 "    module_string: uefi-loader\n"
 "    # Data files packed from the project's files\\ folder; the installer's\n"
-"    # 'install' command copies them onto the disk (easyos_install_files()).\n"
+"    # 'install' command copies them onto the disk's data partition\n"
+"    # (easyos_install_files()).\n"
 "    module_path: boot():/boot/files.bin\n"
 "    module_string: easyos-files\n";
 
@@ -1409,7 +1414,8 @@ static bool project_has_split_layout(void) {
  * build\files.bin; make_iso() carries it as boot\files.bin and the default
  * limine.conf templates pass it to the booted program as the Limine module
  * "easyos-files". The installer's 'install' command copies the files onto
- * the disk with easyos_install_files() (lib/easyos/install.c).
+ * the disk's data partition with easyos_install_files()
+ * (lib/easyos/install.c).
  *
  * Manifest layout written here (parsed by easyos_install_files):
  *
@@ -1685,7 +1691,7 @@ static bool make_iso(const char *boot_elf, const char *boot_name,
 
     /* Data files packed from the project's files\ folder (the build always
      * packs one, even an empty manifest); the installer's 'install' command
-     * copies them onto the disk via easyos_install_files(). */
+     * copies them onto the disk's data partition via easyos_install_files(). */
     if (file_exists("build\\files.bin")) {
         join_path(dst, sizeof(dst), stage, "boot\\files.bin");
         if (!copy_file("build\\files.bin", dst)) {

@@ -81,7 +81,7 @@ static void print_help(void) {
     console_write_line("  events          drain and print raw key events (arrows, F-keys, ...)");
     console_write_line("  colors          print the console colour palette");
     console_write_line("  disk            ATA disks and mounted FAT filesystem information");
-    console_write_line("  format [label]  format the first ATA disk (MBR + FAT16) and mount it");
+    console_write_line("  format [label]  format the first ATA disk (MBR + boot + data) and mount the data partition");
     console_write_line("  install         write EasyOs boot files + Limine BIOS boot code to the disk");
     console_write_line("  setup [label]   format the first ATA disk, then install EasyOs on it");
     console_write_line("  ls [path]       list a FAT directory (default: root)");
@@ -221,7 +221,7 @@ static bool format_first_disk(const char *label) {
         return false;
     }
     struct block_device *disk = ata_disk(0);
-    console_printf("Formatting %s (%llu KiB): MBR + FAT16 partition at LBA 2048...\n",
+    console_printf("Formatting %s (%llu KiB): boot (16 MiB) + data partitions...\n",
                    disk->name,
                    (unsigned long long)(block_size_bytes(disk) / 1024u));
     if (!fs_format(disk, label)) {

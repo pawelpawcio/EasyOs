@@ -226,7 +226,7 @@ static bool format_first_disk(const char *label) {
                    (unsigned long long)(block_size_bytes(disk) / 1024u));
     if (!fs_format(disk, label)) {
         g_fs_ready = fs_is_mounted();
-        console_write_line("Format failed (disk is smaller than 4 MiB or read-only).");
+        console_write_line("Format failed (disk is read-only, too small, or a write did not complete).");
         return false;
     }
     g_fs_ready = fs_is_mounted();

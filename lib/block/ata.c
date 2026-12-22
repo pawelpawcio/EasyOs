@@ -244,7 +244,9 @@ static bool ata_write(struct block_device *device, uint64_t lba, uint32_t count,
         }
         uint32_t batch = count > 255u ? 255u : count;
 
-        if (!ata_wait_not_busy()) {
+        /* Both waits can outlast a normal command: a slow host may hold BSY
+         * for millions of spins while committing (see ata_flush()). */
+        if (!ata_wait_not_busy_limit(200000000u)) {
             return false;
         }
         ata_select(slave, (uint32_t)lba);
@@ -265,7 +267,13 @@ static bool ata_write(struct block_device *device, uint64_t lba, uint32_t count,
                 outw(ATA_PRIMARY_IO + ATA_REG_DATA, value);
             }
             source += 512;
-            if (!ata_wait_not_busy()) {
+            /* Wait for the host to commit the sector. A slow host can hold
+             * BSY for far longer than a normal command while committing the
+             * first write to a freshly allocated region (observed: millions
+             * of spins, while the data is still committed correctly), so the
+             * same generous limit as FLUSH CACHE is used here. A short
+             * limit would report a false write failure. */
+            if (!ata_wait_not_busy_limit(200000000u)) {
                 return false;
             }
             uint8_t status = ata_status();

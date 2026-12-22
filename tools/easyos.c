@@ -51,7 +51,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define EASYOS_VERSION "1.3.0"
+#define EASYOS_VERSION "1.3.1"
 #define PATH_BUF 1024
 #define CMD_BUF 8192
 
@@ -208,7 +208,7 @@ static const char TEMPLATE_INSTALLER_MAIN_C[] =
 "                   disk->name,\n"
 "                   (unsigned long long)(block_size_bytes(disk) / (1024u * 1024u)));\n"
 "    if (!fs_format(disk, label)) {\n"
-"        console_write_line(\"Format failed: the disk is smaller than 4 MiB or read-only.\");\n"
+"        console_write_line(\"Format failed: the disk is read-only, too small, or a write did not complete.\");\n"
 "        return;\n"
 "    }\n"
 "    struct block_device *mounted = fs_device();\n"
